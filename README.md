@@ -2,6 +2,10 @@
   <img src="https://raw.githubusercontent.com/numinosumworks/branding/main/social/banner.png" alt="Numinosum Works: software with a shadow" width="100%">
 </p>
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/numinosumworks/branding/main/works/sigillum-disc.svg" alt="Sigillum mandala: a wax seal with a keyhole" width="160">
+</p>
+
 # Sigillum
 
 Certificates for homelabs, built for AI agents to install, run and repair. Written in [Blood](https://blood-lang.org).
