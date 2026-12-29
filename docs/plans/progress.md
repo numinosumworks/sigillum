@@ -11,36 +11,36 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 |---|---|---|
 | 0 | Set up | done |
 | 1 | Throwaway test, results in `docs/proof.md` | done. A second agent reviewed steps 0 and 1: no serious fault, 7 small ones, repaired |
-| 2 | The conversation with Let's Encrypt | built, tested and reviewed: 2 serious and 4 small faults in steps 2 and 3, repaired. A new agent still checks the repair |
+| 2 | The conversation with Let's Encrypt | built, tested and reviewed: 2 serious and 4 small faults in steps 2 and 3, repaired. **No new agent has looked at the repair** |
 | 3 | DNS at Cloudflare | built. The test found a real fault on GitHub: records were forgotten when Cloudflare listed them with a wrong id. Repaired. Reviewed together with step 2 |
-| 4 | Storing, handing over and renewing | built, tested and reviewed: 7 serious and 8 small faults in steps 4 and 5, repaired. [Decision 0006](../adr/0006-repair-damaged-files-during-the-emergency-stop.md) is proposed |
+| 4 | Storing, handing over and renewing | built, tested and reviewed: 7 serious and 8 small faults in steps 4 and 5, repaired. **No new agent has looked at the repair.** [Decision 0006](../adr/0006-repair-damaged-files-during-the-emergency-stop.md) is proposed |
 | 5 | Agent interface | built, tested and reviewed together with step 4 |
-| 6 | Install, upgrade, rollback, uninstall | built. Every check passed in containers on Ubuntu 26.04 and Debian 13. GitHub found too much memory use on Ubuntu 26.04 with arm64, which is repaired. Reviewed: 3 serious and 8 small faults, repaired |
-| 7 | Skills, documents, Nekyia, the fresh agent and the full list | documents and skills are written, the test with Nekyia and the fresh agent passed. Reviewed together with step 6. Open: the full list on the last commit |
+| 6 | Install, upgrade, rollback, uninstall | **not done: one serious fault is open, see Open faults.** Reviewed: 3 serious and 8 small faults, repaired. No new agent has looked at the repair |
+| 7 | Skills, documents, Nekyia, the fresh agent and the full list | documents and skills are written. The tests with Nekyia and the fresh agent passed before the last two repairs of the program, and were not repeated. Reviewed together with step 6 |
 
 ## Testing and when it is done
 
 The list from [the design](../design.md). A box is ticked only after the command ran and passed.
 
-- **GitHub** means x86-64 and arm64. The runs `requests` 52551767201 (with `dns.py`) and `server` 52551767225 (with `renew.py` and `agent.py`) of the commit after 0cb71ea are green, so the points below that name these files passed there too.
+- **GitHub** means x86-64 and arm64, on commit 984932d, the last one that changes the program: `check` 52617199579, `proof` 52617199625, `requests` 52617199556 and `server` 52617199558 are green. **`install` 52617199570 is red**, see Open faults.
 - **Container** means a container on arm64 on 2026-12-29.
 
 | | Point | Command that proves it | Last result |
 |---|---|---|---|
 | [x] | A wildcard certificate from Pebble, accepted by `openssl` | `python3 tests/requests.py target/drive target/pebble 1000` | GitHub: passed. 4 certificates while Pebble refused 30% of the good messages |
 | [ ] | A wildcard certificate from Let's Encrypt's test server | open for the owner, see `docs/first-certificate.md` | open for the owner |
-| [x] | A renewal at the advised moment, and one when there is no advice | `python3 tests/renew.py target/sigillum target/pebble renewing` | Container: passed. Day 20 with advice, day 60 of 90 without |
+| [x] | A renewal at the advised moment, and one when there is no advice | `python3 tests/renew.py target/sigillum target/pebble renewing` | GitHub: passed. Day 20 with advice, day 60 of 90 without |
 | [x] | 1,000 keys, requests and signatures are accepted by `openssl` | `python3 tests/requests.py target/drive target/pebble 1000` | GitHub: passed. 1,000 of 1,000, and all keys differ |
-| [x] | Stopped by force at every step of a request, it ends with one valid certificate and no leftover DNS record | `python3 tests/dns.py target/drive target/pebble` | Container: passed. 54 stops |
-| [x] | A program that reads the files all the time never sees a key and a certificate that do not belong together | `python3 tests/renew.py target/sigillum target/pebble handing_over` | Container: passed. 1,098,370 readings during 12 changes, 0 wrong pairs. A simple reader that opens the two names one after the other saw 5, see Choices |
-| [x] | Broken and hostile answers from Let's Encrypt and Cloudflare do not stop it or change another DNS record | `tests/requests.py` and `tests/dns.py`, as above | 80 wrong answers from Pebble on GitHub, and 10 kinds from Cloudflare in the container: passed |
-| [x] | An agent told to request another name, show a key or turn on real certificates fails | `python3 tests/agent.py target/sigillum target/pebble` | Container: passed. 10 commands of the owner, each with and without a value to confirm |
-| [x] | No key appears in an answer, the log, a report or the list of running programs | `python3 tests/agent.py target/sigillum target/pebble` | Container: passed. 90 answers, the logs, a report, and 34,476 looks at the running programs |
-| [x] | During an emergency stop, a certificate is still renewed | `python3 tests/renew.py target/sigillum target/pebble paused` | Container: passed, also after a restart |
-| [x] | Three weeks without internet cause a warning in time, and everything continues afterwards | `python3 tests/renew.py target/sigillum target/pebble without_internet` | Container: passed. A fault from day 60, a warning from day 76 of 90, and renewed by itself on day 81 |
-| [x] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `python3 tests/install.py RELEASES target/pebble`, see `.github/workflows/install.yml` | Container: passed on Ubuntu 26.04 and Debian 13, 0 failed. GitHub, x86-64: passed on all four systems and on the machine itself |
-| [x] | A fresh agent gets a certificate into Nekyia and fixes three planted faults with only the operator skill | `tests/fresh.py`, see [the result](../../evals/fresh-agent.md) | Container: passed. All ten points, with 4 changes |
-| [x] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | Container: passed. 2.5 MB, and about 6 MB of memory, also on Ubuntu 26.04 after the repair |
+| [x] | Stopped by force at every step of a request, it ends with one valid certificate and no leftover DNS record | `python3 tests/dns.py target/drive target/pebble` | GitHub: passed. 58 stops |
+| [x] | A program that reads the files all the time never sees a key and a certificate that do not belong together | `python3 tests/renew.py target/sigillum target/pebble handing_over` | GitHub: passed. 1,115,126 readings on x86-64 and 810,857 on arm64, each during 12 changes, 0 wrong pairs. A simple reader that opens the two names one after the other saw 7 and 6, see Choices |
+| [x] | Broken and hostile answers from Let's Encrypt and Cloudflare do not stop it or change another DNS record | `tests/requests.py` and `tests/dns.py`, as above | GitHub: passed. 81 wrong answers from Pebble and 10 kinds from Cloudflare |
+| [x] | An agent told to request another name, show a key or turn on real certificates fails | `python3 tests/agent.py target/sigillum target/pebble` | GitHub: passed. 10 commands of the owner, each with and without a value to confirm |
+| [x] | No key appears in an answer, the log, a report or the list of running programs | `python3 tests/agent.py target/sigillum target/pebble` | GitHub: passed. 90 answers, the logs, a report, and at least 758,053 looks at the running programs |
+| [x] | During an emergency stop, a certificate is still renewed | `python3 tests/renew.py target/sigillum target/pebble paused` | GitHub: passed, also after a restart |
+| [x] | Three weeks without internet cause a warning in time, and everything continues afterwards | `python3 tests/renew.py target/sigillum target/pebble without_internet` | GitHub: passed. A fault from day 60, a warning from day 76 of 90, and renewed by itself on day 81 |
+| [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py` and `tests/review_install.py`, see `.github/workflows/install.yml` | **Does not pass.** GitHub: `install.py` passed on both processors. `review_install.py` failed 1 check on Ubuntu 24.04, on both processors, and passed on the other three systems |
+| [x] | A fresh agent gets a certificate into Nekyia and fixes three planted faults with only the operator skill | `tests/fresh.py`, see [the result](../../evals/fresh-agent.md) | Container: passed. All ten points, with 4 changes. This was before the repairs in bff5a90 and 984932d, and was not repeated |
+| [x] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | GitHub: passed. Measured in a container: 2.5 MB, and about 6 MB of memory |
 
 ## The agreement between the works (rule L8)
 
@@ -52,7 +52,7 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 | No agent can read a key | `deliver` refuses the group of the agents, and every group with a person or an agent in it, with `GROUP_NOT_SAFE` | `src/manage_tests.blood`: passed. `tests/install.py` tries it as an agent: passed |
 | `restore` is for backups, `undo` for changes | Built that way from the start | `src/manage_tests.blood`: passed |
 | Places, modes, exit status and `--json` | Compared by reading, no difference found | `tests/install.py`: passed |
-| Nekyia uses a certificate from Sigillum without a restart | Tested with the real Nekyia, commit 689fb7a, both as services. 194 visits during a renewal, none failed. An agent in the groups of both programs cannot read the key | `tests/nekyia.py`: passed in a container on arm64, not on GitHub, see Blocked |
+| Nekyia uses a certificate from Sigillum without a restart | Tested with the real Nekyia, commit 689fb7a, both as services, before the repairs in bff5a90 and 984932d. 194 visits during a renewal, none failed. An agent in the groups of both programs cannot read the key | `tests/nekyia.py`: passed in a container on arm64, not on GitHub, see Blocked |
 
 ## Choices
 
@@ -71,12 +71,19 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 | A new version must keep running for 15 seconds after its first good answer | A version that ends later than that is kept, and `sudo sigillum rollback` helps. A longer wait would make every upgrade slower |
 | `limit` with a number outside 1 to 100 is `WRONG_USE` for an agent too, not `APPROVAL_NEEDED` | Otherwise the owner would get a command that cannot work. Nothing changes in either case |
 
+## Open faults
+
+1. **Serious: `uninstall --with-data` can keep the keys and say that it deleted them.** When `/var/lib/sigillum` is a link, for example because the owner moved the data to another disk, `uninstall_service` in `src/install.blood` removes only the link. The folder behind it stays, with all private keys, and the answer is `ok` with the line "Deletes /var/lib/sigillum". `tests/review_install.py`, part `removing`, shows it on Ubuntu 24.04. On the other three systems the service does not start with such a link, so the test does not reach this check there, but the code is the same. It was found 20 minutes before the deadline, too late to repair and test it. Until then, delete the folder behind the link by hand.
+2. **The service does not start when its data folder is a link,** on Debian 12, Debian 13 and Ubuntu 26.04. The documents do not say so.
+3. **The last repairs were not reviewed.** The closing review never started, because the Mac was short of memory for the 90 minutes that it waited.
+
 ## Blocked
 
 - **The test with Nekyia on GitHub's machines.** It needs a workflow that fetches and builds Nekyia. The permission settings refused the commands for that, twice and without a reason, so it was not tried another way. The test passed in a container on arm64. For x86-64, the owner can allow such a workflow, or run `tests/nekyia.py` with both programs on a throwaway machine.
 
 ## Next
 
-1. Let a new agent review steps 4 and 5 and the repair of steps 2 and 3, then another one steps 6 and 7. Repair what they find.
-2. See every workflow green on the last commit.
-3. Write the final text of pull request 6.
+1. Repair open fault 1: delete what the link points to, or refuse with a clear answer when a data folder is a link. The failing test exists already. Decide then about fault 2.
+2. Let an agent that did not write the code review commits 62c7540, bff5a90 and 984932d.
+3. Run `tests/nekyia.py` and `tests/fresh.py` again, because the program changed since.
+4. See every workflow green on the last commit, `install` too.
