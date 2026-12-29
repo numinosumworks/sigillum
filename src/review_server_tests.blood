@@ -1,0 +1,154 @@
+namespace sigillum
+
+// By the second agent, for steps 4 and 5. Each test says what the design asks for. The comment names
+// the number in the list of tests/review_server.py.
+
+priv fn review_goal(names: Vec<str>) -> Goal { Goal { id: folder_of(names[0]), names: names.clone() } }
+
+priv fn review_stored(names: Vec<str>, real: bool, number: u64) -> Stored { Stored { chain: "chain ${names[0]}", key: "key ${names[0]}", names: names.clone(), not_before: 0, not_after: 9_000_000_000, got: 0, real, directory: "https://ca.example/directory", number } }
+
+// Broken answers: a window shorter than a second is allowed by the standard.
+test "advice with a window inside one second does not stop Sigillum" {
+    let s = Stored { got: 0, not_after: 90 * DAY, ..review_stored(["a.home.example"], true, 1) }
+    let (at, _) = renew_time(s, .Some(Advice { start: 60 * DAY, end: 60 * DAY, again: 3600 }), "name")
+    assert at <= 75 * DAY
+}
+
+/// Let's Encrypt with a window inside one second, and one with years that do not fit.
+layer ShortWindow: Web { fn send(ask: Ask) -> Reply fails { Trouble } { if ask.url.ends_with("/dir") { Reply { status: 200, body: "{\"newNonce\":\"https://ca.example/n\",\"newAccount\":\"https://ca.example/a\",\"newOrder\":\"https://ca.example/o\",\"renewalInfo\":\"https://ca.example/r\"}" } } else { Reply { status: 200, body: "{\"suggestedWindow\":{\"start\":\"2027-01-01T00:00:00.1Z\",\"end\":\"2027-01-01T00:00:00.9Z\"}}" } } } }
+
+const REVIEW_CERT: str = """
+-----BEGIN CERTIFICATE-----
+MIIBhzCCAS6gAwIBAgIUdeNTVR0UxVn0bO2UKDm8QO9zf3UwCgYIKoZIzj0EAwIw
+DDEKMAgGA1UEAwwBdDAeFw0yNjEyMjkxODE3NTBaFw0yODAyMDIxODE3NTBaMAwx
+CjAIBgNVBAMMAXQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASQMVvm/dUUWZ36
+fCKKxwwaYWfbV6NUJfnsQetIhYyZhExpvqfeMP8NM70dmJOTwsqIIHsgPtPlXrhN
+PEqK2pWQo24wbDAdBgNVHQ4EFgQURSMUBb7lHF0LKkTnToSkdwMTNhQwDwYDVR0T
+AQH/BAUwAwEB/zAZBgNVHREEEjAQgg5hLmhvbWUuZXhhbXBsZTAfBgNVHSMEGDAW
+gBRFIxQFvuUcXQsqROdOhKR3AxM2FDAKBggqhkjOPQQDAgNHADBEAiAEvHDTSIsI
+qm7WHHuPAFGvyEWlkyztaA6qQFKsz7B96AIgNOwcF+eDrx/RxqTalzqAt8o5gCRw
+Xk04ZMUM7l2Rua0=
+-----END CERTIFICATE-----
+"""
+
+test "advice inside one second is refused or usable when it is read" {
+    provide { ShortWindow } {
+        let read = try ask_advice("https://ca.example/dir", first_der(REVIEW_CERT.trim())?)
+        // The certificate has a renewal name, so the window was really read.
+        assert !(read is .Ok(none) && none.is_none())
+        assert !(read is .Ok(found) && found is .Some(a) && a.end <= a.start)
+    }
+}
+
+// 22
+test "a damaged real certificate is not replaced by a test one" {
+    let goal = review_goal(["a.home.example"])
+    // Real certificates were on, the owner turned them off, and the files at the program are still real.
+    let want = wanted_now(goal, .Err(.Damaged), Course {}, Situation { now: 1000 })
+    assert want.is_none() || want.is_some() && (want ?? Want { names: [], real: false, why: "" }).real
+}
+
+// 21, 6
+test "an agent with a low number and the group of Sigillum as its main group is found in a group for keys" {
+    let users = "root:x:0:0::/:\nnekyia:x:990:990::/:\nbot:x:400:985::/:\n"
+    let groups = "sigillum:x:985:\nnekyia-keys:x:980:nekyia,bot\n"
+    assert person_in(groups, users, "nekyia-keys") == .Some("bot")
+}
+
+// 1, 3 and 22: the preview is what happens, and only the owner turns on real certificates.
+test "with real certificates off, a request for more names asks for what its preview said" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        assert as_owner("allow", naming("*.home.example"))?.changed
+        assert agent("request", requesting("a.home.example"))?.changed
+        save_stored("/data", "a.home.example", review_stored(["a.home.example"], true, 1))?
+        assert !read_settings("/data")?.live
+        let args = "{\"names\":[\"a.home.example\",\"secret.home.example\"]}"
+        let preview = as_user(1000, "request", args, "")?
+        let says_test = (preview.effects ?? Effects { action: "", target: "", lines: [] }).lines.any { l => l.contains("a test certificate") }
+        assert agent("request", args)?.changed
+        let goals = read_goals("/data")?
+        let want = wanted_now(goals[0], try read_stored("/data", "a.home.example"), Course {}, Situation { now: seconds_now() }) ?? Want { names: [], real: false, why: "" }
+        assert want.names.len() == 2 && want.real != says_test
+    }
+}
+
+// 17: no two certificates have the same folder at a program.
+test "a request that was undone while it was under way does not share a folder with the next one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        assert as_owner("allow", naming("*.home.example"))?.changed
+        assert agent("request", requesting("typo.home.example"))?.changed
+        let under_way = read_goals("/data")?[0].clone()
+        assert agent("undo", "")?.changed && agent("request", requesting("photos.home.example"))?.changed
+        // `care_for` finishes with the goal that it began with.
+        save_stored("/data", under_way.id, review_stored(under_way.names, false, under_way.number))?
+        assert read_goals("/data")?[0].number != under_way.number
+    }
+}
+
+// 17
+test "undo does not bring back a name that the owner took away" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        assert as_owner("allow", naming("*.home.example"))?.changed
+        assert agent("request", requesting("a.home.example"))?.changed && agent("stop", stopping("a.home.example"))?.changed
+        assert as_owner("disallow", naming("*.home.example"))?.changed
+        assert agent("undo", "")?.code == "NAME_NOT_ALLOWED" && !read_goals("/data")?[0].renew
+    }
+}
+
+// 14: the order of the names, capitals and doubles do not make a new limit.
+test "the weekly limit counts the same names in any order" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/data")?
+        let names: Vec<str> = ["a.home.example", "b.home.example"]
+        let all: Vec<Counted> = []
+        for i in 0..3u64 { all.push(Counted { order: "$i", names: names.clone(), time: seconds_now() }) }
+        save(counted_file("/data"), CountedList { requests: all })?
+        assert next_real("/data", ["b.home.example", "a.home.example"], "")? > 0
+        assert next_real("/data", ["a.home.example"], "")? == 0
+    }
+}
+
+// Broken answers: dates that do not fit into the time of Blood, which ends in the year 2262.
+test "dates in the far future are refused and do not stop Sigillum" {
+    for text in ["9999-12-31T23:59:59Z", "2262-04-12T00:00:00Z", "0001-01-01T00:00:00Z"] {
+        let ns = try { std.time.parse_rfc3339(text)?.ns } catch { std.Malformed { .. } => 1 }
+        assert ns != 0
+    }
+    assert wait_of("Fri, 31 Dec 9999 23:59:59 GMT", 0) <= 86400
+}
+
+// The same for the end of a certificate, which `status` shows.
+test "the end of a certificate in the far future can be shown" {
+    assert time_text(9_300_000_000).len() > 0
+}
+
+/// Cloudflare takes a record, but does not show it yet.
+layer SlowCloudflare: Web { fn send(ask: Ask) -> Reply fails { Trouble } { if ask.url.contains("/zones?") { Reply { status: 200, body: "{\"success\":true,\"result\":[{\"id\":\"22222222222222222222222222222222\",\"name\":\"home.example\"}]}" } } else { Reply { status: 200, body: "{\"success\":true,\"result\":[]}" } } } }
+
+// 10, and the repair of steps 2 and 3: one empty list right after making a record does not forget it.
+test "a record that is made a second time is not forgotten after one empty list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, SlowCloudflare } {
+        std.sys.Fs.make_dir_all("/data")?
+        // This clock starts at 0, which means "never" in the list.
+        std.sys.Clock.sleep(std.time.millis(1000))
+        let c = Cloudflare { address: "https://cloudflare.example", public_dns: "https://dns.example", key: "x" }
+        let _ = publish("/data", c, "home.example", "the-proof")?
+        clean_dns("/data", c)?
+        assert made_records("/data")?.len() == 1
+        // The next attempt goes on with the same request, so it makes the same record again.
+        std.sys.Clock.sleep(std.time.millis(700_000))
+        let _ = publish("/data", c, "home.example", "the-proof")?
+        clean_dns("/data", c)?
+        assert made_records("/data")?.len() == 1
+    }
+}
+
+// 20: these characters are invisible for people, and a language model can read them as letters.
+test "text from outside has no invisible letters" {
+    let text: str = "a"
+    std.text.push_char(mut text, std.text.Char(0xE0041))
+    assert shown(text) == "a"
+}
