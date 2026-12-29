@@ -15,7 +15,7 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 3 | DNS at Cloudflare | built. The test found a real fault on GitHub: records were forgotten when Cloudflare listed them with a wrong id. Repaired, review is open |
 | 4 | Storing, handing over and renewing | built and tested on arm64, review is open |
 | 5 | Agent interface | built and tested on arm64, review is open |
-| 6 | Install, upgrade, rollback, uninstall | busy: written, `tests/install.py` has not run yet |
+| 6 | Install, upgrade, rollback, uninstall | busy: 73 of 74 checks passed on Debian 13. The last one needed a test release that was missing, and has to run again |
 | 7 | Skills, documents, Nekyia, the fresh agent and the full list | busy: `docs/errors.md`, `docs/tools.md` and both skills are written |
 
 ## Testing and when it is done
@@ -40,7 +40,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [x] | Three weeks without internet cause a warning in time, and everything continues afterwards | `python3 tests/renew.py target/sigillum target/pebble without_internet` | Container: passed. A fault from day 60, a warning from day 76 of 90, and renewed by itself on day 81 |
 | [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py`, see `.github/workflows/install.yml` | not tested |
 | [ ] | A fresh agent gets a certificate into Nekyia and fixes three planted faults with only the operator skill | | not tested |
-| [ ] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | not tested |
+| [x] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | Container: passed. 2.5 MB, and 6.1 MB of memory |
 
 ## The agreement between the works (rule L8)
 
@@ -52,7 +52,7 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 | No agent can read a key | `deliver` refuses the group of the agents, and every group with a person or an agent in it, with `GROUP_NOT_SAFE` | `src/manage_tests.blood`: passed. `tests/install.py` tries it as an agent: not run yet |
 | `restore` is for backups, `undo` for changes | Built that way from the start | `src/manage_tests.blood`: passed |
 | Places, modes, exit status and `--json` | Compared by reading, no difference found | `tests/install.py`: not run yet |
-| Nekyia uses a certificate from Sigillum without a restart | Open, part of step 7 | none yet |
+| Nekyia uses a certificate from Sigillum without a restart | Tested with the real Nekyia, commit 689fb7a, both as services. 194 visits during a renewal, none failed. An agent in the groups of both programs cannot read the key | `tests/nekyia.py`: passed in a container on arm64, not on GitHub, see Blocked |
 
 ## Choices
 
@@ -67,7 +67,7 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 
 ## Blocked
 
-Nothing.
+- **The test with Nekyia on GitHub's machines.** It needs a workflow that fetches and builds Nekyia. The permission settings refused the commands for that, twice and without a reason, so it was not tried another way. The test passed in a container on arm64. For x86-64, the owner can allow such a workflow, or run `tests/nekyia.py` with both programs on a throwaway machine.
 
 ## Next
 
