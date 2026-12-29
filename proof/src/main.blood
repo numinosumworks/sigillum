@@ -80,7 +80,8 @@ priv fn get(w: Wanted) needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.
     let at = std.json.Cursor.new(std.bytes.of_str(order.body)).field("authorizations")?.index(0)?.as_str()?
     let proofs = say(mut t, at, "")?.body
     let list = std.json.Cursor.new(std.bytes.of_str(proofs)).field("challenges")?
-    let host = text_at_path(proofs)?
+    // The name that was asked for, never one from an answer.
+    let host = if w.name.starts_with("*.") { w.name[2..].clone() } else { w.name.clone() }
     while list.next_elem()? is .Some(c) {
         if c.str_or("type", "")? != "dns-01" { continue }
         let answer = "${c.field("token")?.as_str()?}.${b64(std.crypto.sha256(std.bytes.of_str(jwk(t.key))))}"
@@ -97,8 +98,6 @@ priv fn get(w: Wanted) needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.
     std.sys.write_text("${w.folder}/privkey.pem", key_pem(k))?
 }
 
-priv fn text_at_path(proofs: str) -> str fails { std.json.Bad } { std.json.Cursor.new(std.bytes.of_str(proofs)).field("identifier")?.field("value")?.as_str()? }
-
 priv fn wait_for(mut t: Talk, place: str, wanted: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { WebFault, std.os.Errno, tls.BadSignature, tls.ServerConfigError, tls.BadDer, std.json.Bad } {
     for _ in 0..30 {
         let body = say(mut t, place, "")?.body
@@ -113,6 +112,7 @@ priv fn wait_for(mut t: Talk, place: str, wanted: str) -> str needs { std.sys.Pr
 /// Pebble's DNS server for tests takes records over plain HTTP, on this machine only.
 priv fn set_dns(dns: str, host: str, value: str) needs { std.sys.Process } fails { WebFault } {
     let cmd = std.sys.command("/usr/bin/curl")
-    for a in ["-q", "--silent", "--fail", "--data", "{\"host\":\"$host\",\"value\":\"$value\"}", "$dns/set-txt"] { std.sys.arg(mut cmd, a) }
+    for a in ["-q", "--silent", "--fail", "--proto", "=http", "--connect-timeout", "5", "--max-time", "10", "--max-filesize", "65536", "--data", "{\"host\":\"$host\",\"value\":\"$value\"}", "$dns/set-txt"] { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some([])
     let _ = std.sys.Process.run(cmd) catch { _ => fail WebFault { why: "the DNS server for tests does not answer" } }
 }

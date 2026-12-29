@@ -6,6 +6,7 @@ Use: python3 proof/run.py PROGRAM PEBBLE_FOLDER COUNT
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,8 @@ def samples(work):
         seen.add(public.read_text())
         text = run("openssl", "req", "-in", csr, "-verify", "-noout", "-text", "-pubkey")
         assert "verify OK" in text, text
-        assert f"DNS:*.home{i}.example, DNS:home{i}.example" in text and public.read_text() in text, text
+        assert public.read_text() in text, text
+        assert re.findall(r"DNS:([^,\s]+)", text) == [f"*.home{i}.example", f"home{i}.example"], text
         assert "Verified OK" in run("openssl", "dgst", "-sha256", "-verify", public, "-signature", work / f"{i}.sig", work / f"{i}.message")
         # A check that accepts everything would prove nothing.
         (work / "other").write_bytes((work / f"{i}.message").read_bytes() + b"x")
