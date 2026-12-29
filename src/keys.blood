@@ -1,0 +1,67 @@
+namespace sigillum
+
+/// A private key and its public half. Nothing can show it as text by accident, because it has
+/// neither `Show` nor `Json`.
+pub struct Key { d: [u8; 32], point: Vec<u8> }
+
+/// A key cannot be made, read or used.
+@derive(std.Eq, Copy)
+pub struct KeyFault {}
+
+priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { KeyFault } {
+    let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail KeyFault {} }
+    if bytes.len() != 32 { fail KeyFault {} }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+priv fn key_from(d: [u8; 32]) -> Key {
+    let point = std.bytes.Bytes.new()
+    tls.p256_public(d, mut point)
+    Key { d, point: std.bytes.Bytes.into_vec(move point) }
+}
+
+/// A new key from the random numbers of Linux.
+fn make_key() -> Key needs { std.sys.Random } fails { KeyFault } {
+    // A number outside the range has a chance of about 1 in 4 billion.
+    for _ in 0..10 {
+        let d = random32()?
+        if tls.p256_scalar_valid(d) { return key_from(d) }
+    }
+    fail KeyFault {}
+}
+
+/// The private key as PKCS#8, for a file that only Sigillum can read.
+fn key_pem(k: Key) -> str fails { KeyFault } {
+    let text = tls.p256_pkcs8_pem(k.d) catch { _ => fail KeyFault {} }
+    std.text.from_utf8(text) catch { std.Malformed { .. } => fail KeyFault {} }
+}
+
+fn read_key(pem: str) -> Key fails { KeyFault } {
+    let key = tls.ServerKey.from_pem(std.bytes.of_str(pem)) catch { _ => fail KeyFault {} }
+    let secret = tls.ServerKey.into_p256_secret(move key) catch { _ => fail KeyFault {} }
+    let d = secret.expose()
+    tls.Secret32.wipe(move secret)
+    key_from(d)
+}
+
+/// An ECDSA signature with SHA-256, as DER.
+fn sign(k: Key, message: [u8]) -> Vec<u8> needs { std.sys.Random } fails { KeyFault } {
+    let key = tls.ServerKey.p256(k.d) catch { _ => fail KeyFault {} }
+    defer tls.ServerKey.wipe(move key)
+    let seed = random32()?
+    key.sign_seeded(message, seed) catch { tls.BadSignature { .. } => fail KeyFault {} }
+}
+
+/// A certificate request for these names, as DER.
+fn certificate_request(k: Key, names: Vec<str>) -> Vec<u8> needs { std.sys.Random } fails { KeyFault } {
+    let info = request_info(k.point, names)
+    let signature = sign(k, info)?
+    sequence([info, sequence([oid(OID_ECDSA_SHA256)]), bit_string(signature)])
+}
+
+/// The public key as ACME writes it. The order of the fields matters for its fingerprint.
+fn public_jwk(k: Key) -> str { "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${b64url(k.point.view_of()[1..33])}\",\"y\":\"${b64url(k.point.view_of()[33..65])}\"}" }
+
+fn fingerprint(k: Key) -> str { b64url(std.crypto.sha256(std.bytes.of_str(public_jwk(k)))) }

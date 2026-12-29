@@ -1,0 +1,55 @@
+namespace sigillum
+
+// The addresses of the services on the internet, the only list of them.
+
+/// Where Sigillum gets certificates and proves names.
+@derive(std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Services {
+    letsencrypt: str = "https://acme-v02.api.letsencrypt.org/directory",
+    letsencrypt_test: str = "https://acme-staging-v02.api.letsencrypt.org/directory",
+    cloudflare: str = "https://api.cloudflare.com/client/v4",
+    /// Cloudflare's public DNS service, asked over HTTPS.
+    public_dns: str = "https://cloudflare-dns.com/dns-query",
+    /// The certificates to trust for these addresses. Empty means those of the system.
+    ca: str = "",
+    /// How many seconds the clock of Sigillum runs ahead of that of the machine.
+    clock_ahead: i64 = 0,
+}
+
+/// With this file, the owner points Sigillum at test servers.
+const TEST_SERVICES: str = "/etc/sigillum/test-services.json"
+
+/// The file for test servers cannot be used.
+@derive(std.Eq)
+pub struct ServicesFault { why: str }
+
+/// The addresses to use: the real ones, or those in the file at `path`, if there is one. Its folder
+/// belongs to the administrator, and the file itself may not be open to anybody else.
+fn read_services(path: str) -> Services needs { std.sys.Fs } fails { ServicesFault } {
+    try {
+        if !std.sys.Fs.exists(path)? { return Services {} }
+        if std.sys.Fs.lstat(path)?.mode & 0o170022 != 0o100000 { fail ServicesFault { why: "$path is not a plain file that only its owner can change" } }
+        let found = std.json.decode<Services>(std.sys.Fs.read_text(path)?)?
+        for url in [found.letsencrypt.clone(), found.letsencrypt_test.clone(), found.cloudflare.clone(), found.public_dns.clone()] { if origin_of(url).is_none() { fail ServicesFault { why: "$path has an address that does not start with https" } } }
+        found
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => fail ServicesFault { why: "$path cannot be read" },
+        _ => ?,
+    }
+}
+
+/// `https://name:port` of an address, or `.None` when it is not an `https` address with a plain name.
+fn origin_of(url: str) -> Option<str> {
+    let start = "https://"
+    if !url.starts_with(start) { return .None }
+    let end = start.len()
+    while end < url.len() && url.byte(end) != '/' {
+        let c = url.byte(end)
+        // No user, no question mark, and nothing that `curl` could read in another way.
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == ':') { return .None }
+        end += 1
+    }
+    if end == start.len() { return .None }
+    .Some(url[..end].clone())
+}

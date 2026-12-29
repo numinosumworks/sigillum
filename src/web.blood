@@ -1,0 +1,169 @@
+namespace sigillum
+
+/// Why something did not work: a code from docs/errors.md, the cause for people, and after how many
+/// seconds it makes sense to try again. 0 means that nothing is known about that.
+@derive(std.Eq, std.Json, std.Show)
+pub struct Trouble { code: str, cause: str, wait: u64 = 0 }
+
+/// One request to a service on the internet.
+pub struct Ask {
+    url: str,
+    /// `GET` when it is empty, and `POST` with a body.
+    method: str = "",
+    body: str = "",
+    /// The kind of the body.
+    kind: str = "application/json",
+    /// The kind of answer that is wanted.
+    accept: str = "",
+    /// A secret for the header `Authorization`.
+    bearer: str = "",
+}
+
+pub struct Reply {
+    status: u64,
+    nonce: str = "",
+    location: str = "",
+    /// How many seconds the service asks to wait.
+    wait: u64 = 0,
+    /// How many seconds the clock of this server is behind that of the service.
+    behind: i64 = 0,
+    body: str = "",
+}
+
+/// The only way to the internet.
+pub shareable service Web {
+    fn send(ask: Ask) -> Reply fails { Trouble };
+}
+
+/// How many seconds the clock may differ from that of a service. Beyond it, no date can be trusted.
+const MAX_CLOCK_FAULT: i64 = 3600
+
+/// Asks a service, and stops when the clock of this server is wrong.
+fn ask_web(ask: Ask) -> Reply needs { Web } fails { Trouble } {
+    let r = Web.send(ask)?
+    if r.behind > MAX_CLOCK_FAULT || r.behind < -MAX_CLOCK_FAULT { fail Trouble { code: "CLOCK_WRONG", cause: "The clock of this server differs from that of ${origin_of(ask.url) ?? "the service"} by ${(if r.behind < 0 { -r.behind } else { r.behind }) / 60} minutes. Until it is right, no certificate can be checked or requested", wait: 600 } }
+    r
+}
+
+const SILENT: str = "SERVICE_SILENT"
+/// The largest answer that is read.
+const MAX_REPLY: u64 = 1_048_576
+/// `curl` writes this to standard error after the answer.
+const WRITE_OUT: str = "%{stderr}\\n%{http_code}\\n%header{replay-nonce}\\n%header{location}\\n%header{retry-after}\\n%header{date}\\nend\\n"
+
+/// Calls the program `curl` for each request (decision 0001). `folder` is for bodies, `ca` for the
+/// certificates to trust, and `clock_ahead` is how far the clock was moved for a test.
+pub layer Web.Curl(folder: str, ca: str, clock_ahead: i64): Web needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn send(ask: Ask) -> Reply fails { Trouble } { run_curl(folder, ca, clock_ahead, ask)? }
+}
+
+/// Whether a value can stand between quotes in the input of `curl`.
+priv fn is_safe(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < ' ' || b == '"' || b == '\\' || b == 127 { return false } }
+    true
+}
+
+/// The input of `curl`, which holds everything about the request. Other users of the server can see
+/// the arguments of a program, but not its input.
+priv fn curl_input(ask: Ask, body: str, ca: str) -> str fails { Trouble } {
+    if origin_of(ask.url).is_none() { fail Trouble { code: "ANSWER_DAMAGED", cause: "An address does not start with https and a plain name, so it was not used" } }
+    for value in [ask.url.clone(), ask.method.clone(), ask.kind.clone(), ask.accept.clone(), ask.bearer.clone(), body.clone(), ca.clone()] { if !is_safe(value) { fail Trouble { code: "ANSWER_DAMAGED", cause: "A value has a quote or a line break, so nothing was sent" } } }
+    let lines: Vec<str> = [
+        "url = \"${ask.url}\"",
+        "proto = \"=https\"",
+        "globoff",
+        "silent",
+        "no-location",
+        "tlsv1.2",
+        "connect-timeout = 15",
+        "max-time = 60",
+        "max-filesize = $MAX_REPLY",
+        "user-agent = \"sigillum/$VERSION\"",
+        "write-out = \"$WRITE_OUT\"",
+    ]
+    if ca != "" { lines.push("cacert = \"$ca\"") }
+    if ask.method != "" { lines.push("request = \"${ask.method}\"") }
+    if ask.accept != "" { lines.push("header = \"Accept: ${ask.accept}\"") }
+    if ask.bearer != "" { lines.push("header = \"Authorization: Bearer ${ask.bearer}\"") }
+    if body != "" {
+        lines.push("header = \"Content-Type: ${ask.kind}\"")
+        // Without this, `curl` waits a second for a permission that not every server gives.
+        lines.push("header = \"Expect:\"")
+        lines.push("data-binary = \"@$body\"")
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn silent(url: str, why: str) -> Trouble { Trouble { code: SILENT, cause: "${origin_of(url) ?? "The service"} $why" } }
+
+priv fn run_curl(folder: str, ca: str, clock_ahead: i64, ask: Ask) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Trouble } {
+    let body: str = ""
+    if ask.body != "" {
+        // A body has quotes, so it goes in as a file. It never holds a secret.
+        body = "$folder/body-${std.enc.hex_str(std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail no_random() })}"
+        std.sys.write_text(body, ask.body) catch { std.sys.IoError { path, .. } => fail Trouble { code: "DATA_UNREADABLE", cause: "Cannot write $path" } }
+    }
+    defer { if body != "" { std.sys.Fs.remove(body) ?? () } }
+    let input = curl_input(ask, body, ca)?
+    let answer = std.bytes.Bytes.new()
+    let (status, notes): (std.sys.Exit, str) = try {
+        let cmd = std.sys.command("/usr/bin/curl")
+        // First, so that no file with settings of a user counts.
+        for a in ["-q", "--config", "-"] { std.sys.arg(mut cmd, a) }
+        cmd.env = .Some([])
+        cmd.timeout_ns = 90_000_000_000
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        {
+            errdefer std.sys.IoChild.abort(move child)
+            child.write_all(std.bytes.of_str(input))?
+            child.close_stdin()
+            while child.read_stdout_some(mut answer)? > 0 { if answer.len() > MAX_REPLY { fail silent(ask.url, "sent an answer that is too large") } }
+        }
+        let done = child.close()?
+        if done.timed_out { fail silent(ask.url, "did not answer in time") }
+        (done.status, done.stderr)
+    } catch {
+        std.sys.IoError { path, .. } => fail Trouble { code: "CURL_MISSING", cause: "The program curl cannot be used${if path == "" { "" } else { ": $path" }}" },
+        _ => ?,
+    }
+    match status {
+        .Code(0) => {}
+        .Code(code) => fail silent(ask.url, curl_fault(code)),
+        _ => fail silent(ask.url, "could not be asked, because curl was stopped"),
+    }
+    let lines = notes.split("\n")
+    // Nothing of the service can come before these lines, because `silent` hides every message.
+    if lines.len() < 7 || lines[0] != "" || lines[6] != "end" { fail Trouble { code: "CURL_MISSING", cause: "The program curl is too old. Sigillum needs 7.84 or newer" } }
+    let now = std.sys.Clock.wall()
+    let here = now.ns / 1_000_000_000 - clock_ahead
+    Reply {
+        status: std.num.parse_u64(lines[1]) ?? 0,
+        nonce: lines[2].trim(),
+        location: lines[3].trim(),
+        wait: wait_of(lines[4].trim(), here),
+        behind: if http.parse_date(lines[5].trim()) is .Some(there) { there.ns / 1_000_000_000 - here } else { 0 },
+        body: std.text.from_utf8_lossy(answer.view_of()),
+    }
+}
+
+priv fn no_random() -> Trouble { Trouble { code: "DATA_UNREADABLE", cause: "Linux gives no random numbers" } }
+
+/// Reads `Retry-After`, which is a number of seconds or a time. At most a day counts.
+priv fn wait_of(text: str, now: i64) -> u64 {
+    let seconds: Option<u64> = try std.num.parse_u64(text)
+    if seconds is .Some(n) { return std.num.min(n, 86400) }
+    if http.parse_date(text) is .Some(at) { return std.num.clamp(at.ns / 1_000_000_000 - now, 0, 86400).to_u64() }
+    0
+}
+
+/// What the exit status of `curl` means.
+priv fn curl_fault(code: u8) -> str {
+    match code {
+        5 | 6 => "cannot be found in DNS",
+        7 => "does not answer",
+        28 => "did not answer in time",
+        35 | 51 | 58 | 60 | 77 => "cannot prove that it is the real one. The clock of this server, or its list of trusted certificates, can be wrong",
+        63 => "sent an answer that is too large",
+        n => "could not be asked, and curl ended with $n",
+    }
+}

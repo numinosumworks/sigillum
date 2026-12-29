@@ -1,0 +1,45 @@
+namespace sigillum
+
+/// Text from outside, safe to show: without control characters, and with at most 300 characters.
+/// It is data, and nothing is decided by it.
+fn shown(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() { if c >= ' ' && c != 127 && !(c >= 128 && c < 160) { std.text.push_char(mut out, c) } }
+    shorten(out, 300)
+}
+
+// `shorten`, `quoted`, `shell_word` and `sha256_hex` are from Nekyia, src/hub.blood, src/expose.blood
+// and src/files.blood, commit 74db12c.
+
+fn shorten(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    "${text[..text.floor_char_boundary(max)]}..."
+}
+
+/// As one JSON text of plain characters, for terminals.
+fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A word that a shell reads as one word, also when it is `*.home.example`.
+fn shell_word(text: str) -> str {
+    for b in std.bytes.of_str(text) {
+        let is_plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_' || b == '-' || b == ':'
+        if !is_plain { return "'${text.replace("'", "'\\''")}'" }
+    }
+    text.clone()
+}
+
+fn sha256_hex(data: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(data)) }
+
+/// Base64 as ACME writes it.
+fn b64url(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+/// Whether `text` has only letters, digits, `-` and `_`, as base64 in ACME has.
+fn is_b64url(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for b in std.bytes.of_str(text) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_') { return false } }
+    true
+}

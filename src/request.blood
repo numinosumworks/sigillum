@@ -1,0 +1,273 @@
+namespace sigillum
+
+/// A certificate that is wanted now.
+pub struct Wish {
+    /// The word that stands for it in files.
+    id: str,
+    names: Vec<str>,
+    /// What the owner allowed. It is checked here too, right before a request.
+    allowed: Vec<str>,
+    /// The list of addresses of the server that gives it.
+    directory: str,
+    /// Whether this is the real Let's Encrypt, with its limits, and not its test server.
+    real: bool,
+    /// The renewal name of the certificate that it takes the place of, or empty.
+    replaces: str = "",
+}
+
+/// A new certificate that fits its key and its names.
+@derive(std.Json)
+pub struct Issued { chain: str, key: str, not_before: i64, not_after: i64 }
+
+/// A request that is not finished. After a crash, it goes on from here.
+@derive(std.Json)
+priv struct OpenOrder { url: str, directory: str, names: Vec<str>, key: str, finished: u64 = 0 }
+
+@derive(std.Json)
+priv struct SavedAccount { directory: str, key: str, url: str = "" }
+
+/// A real certificate that was asked for, for the weekly limit.
+@derive(std.Json, std.Eq)
+pub struct Counted { order: str, names: Vec<str>, time: i64 }
+
+@derive(std.Json)
+priv struct CountedList { requests: Vec<Counted> = [] }
+
+/// Let's Encrypt gives five a week for exactly the same names.
+const REAL_A_WEEK: u64 = 3
+const WEEK: i64 = 604_800
+/// How long one attempt may take, besides waiting for DNS.
+const ATTEMPT_SECONDS: u64 = 600
+
+priv fn order_file(data: str, id: str) -> str { "$data/orders/$id.json" }
+
+priv fn counted_file(data: str) -> str { "$data/counted.json" }
+
+priv fn account_file(data: str, directory: str) -> str { "$data/accounts/${sha256_hex(std.bytes.of_str(directory))[..16]}.json" }
+
+priv fn seconds_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn sorted(names: Vec<str>) -> Vec<str> {
+    let all = names.clone()
+    all.sort()
+    all
+}
+
+/// The conversation with the account of this server. A new account is saved before it is used.
+fn open_account(data: str, directory: str) -> Acme needs { Web, std.sys.Fs, std.sys.Random } fails { Trouble } {
+    let path = account_file(data, directory)
+    let saved: Option<SavedAccount> = load<SavedAccount>(path)?
+    let account = if saved is .Some(s) { s.clone() } else {
+        let new = SavedAccount { directory: directory.clone(), key: new_key_pem()? }
+        save(path, new)?
+        new
+    }
+    let key = read_key(account.key) catch { KeyFault { .. } => fail unwritable(path) }
+    let a = open_acme(directory, key, account.url)?
+    if a.account == "" {
+        find_account(mut a)?
+        account.url = a.account.clone()
+        save(path, account)?
+    }
+    a
+}
+
+priv fn new_key_pem() -> str needs { std.sys.Random } fails { Trouble } { try { key_pem(make_key()?)? } catch { KeyFault { .. } => fail no_key() } }
+
+/// When another real certificate for these names may be asked for, or 0 when that is now.
+fn next_real(data: str, names: Vec<str>, order: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let now = seconds_now()
+    let all = (load<CountedList>(counted_file(data))? ?? CountedList {}).requests.clone()
+    // One from the future counts too, because the clock can have been wrong.
+    let recent = all.filter { c => c.order != order && c.names == sorted(names) && c.time > now - WEEK }
+    if recent.len() < REAL_A_WEEK { return 0 }
+    let times = recent.map { c => c.time }
+    times.sort()
+    times[times.len() - REAL_A_WEEK] + WEEK
+}
+
+priv fn check_limit(data: str, wish: Wish, order: str) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if !wish.real { return }
+    let next = next_real(data, wish.names, order)?
+    if next > 0 { fail Trouble { code: "CERTIFICATE_LIMIT_REACHED", cause: "Sigillum asked for $REAL_A_WEEK real certificates for these names within a week, and stops there because Let's Encrypt gives five. The next one is possible at ${time_text(next)}", wait: std.num.max(next - seconds_now(), 1).to_u64() } }
+}
+
+fn time_text(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 }) }
+
+/// Counts this order before it is finished, so that a crash or a restart cannot hide it.
+priv fn count_order(data: str, wish: Wish, order: str) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if !wish.real { return }
+    let now = seconds_now()
+    let all = (load<CountedList>(counted_file(data))? ?? CountedList {}).requests.filter { c => c.time > now - WEEK }
+    if all.any({ c => c.order == order }) { return }
+    all.push(Counted { order: order.clone(), names: sorted(wish.names), time: now })
+    save(counted_file(data), CountedList { requests: all })?
+}
+
+priv fn uncount_order(data: str, order: str) needs { std.sys.Fs } fails { Trouble } {
+    let all = (load<CountedList>(counted_file(data))? ?? CountedList {}).requests.clone()
+    let left = all.filter { c => c.order != order }
+    if left.len() < all.len() { save(counted_file(data), CountedList { requests: left })? }
+}
+
+/// Forgets a request that is finished or cannot be finished.
+fn forget_order(data: str, id: str) needs { std.sys.Fs } fails { Trouble } { forget(order_file(data, id))? }
+
+/// Gets a certificate. It can be stopped at any moment and called again: it then goes on with the
+/// request that was open. The caller saves the certificate and then calls `forget_order`.
+pub fn get_certificate(data: str, c: Cloudflare, wish: Wish) -> Issued needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if not_allowed(wish.allowed, wish.names) is .Some(name) { fail Trouble { code: "NAME_NOT_ALLOWED", cause: "The owner has not allowed ${shown(name)}" } }
+    try { get_once(data, c, wish)? } catch {
+        Trouble { code, .. } if code == ACCOUNT_GONE => {
+            forget(account_file(data, wish.directory))?
+            forget_order(data, wish.id)?
+            get_once(data, c, wish)?
+        }
+        _ => ?,
+    }
+}
+
+priv fn get_once(data: str, c: Cloudflare, wish: Wish) -> Issued needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let a = open_account(data, wish.directory)?
+    let path = order_file(data, wish.id)
+    // An open request that cannot be read is worth nothing.
+    let saved: Option<OpenOrder> = load<OpenOrder>(path) ?? .None
+    let is_new = !(saved is .Some(s) && s.names == wish.names && s.directory == wish.directory)
+    let open = if saved is .Some(s) && !is_new { s.clone() } else {
+        check_limit(data, wish, "")?
+        let key = new_key_pem()?
+        let new = OpenOrder { url: new_order(mut a, wish.names, wish.replaces)?, directory: wish.directory.clone(), names: wish.names.clone(), key }
+        save(path, new)?
+        new
+    }
+    let end = std.sys.Clock.now() + (ATTEMPT_SECONDS + VISIBLE_SECONDS) * 1_000_000_000
+    let is_proved = false
+    loop {
+        let (order, wait) = read_order(mut a, open.url) catch {
+            Trouble { code: "REQUEST_REFUSED", cause, .. } => {
+                // Let's Encrypt has forgotten it.
+                forget_order(data, wish.id)?
+                fail Trouble { code: "REQUEST_REFUSED", cause, wait: 60 }
+            }
+            _ => ?,
+        }
+        match order.status {
+            "pending" => if !is_proved {
+                prove(mut a, data, c, wish, order)?
+                is_proved = true
+                continue
+            },
+            "ready" => {
+                if finish(mut a, data, wish, path, mut open, order)? { continue }
+            }
+            "processing" => {}
+            "valid" => {
+                check_place(a, order.certificate)?
+                let chain = say(mut a, order.certificate, "")?.body
+                return check_certificate(chain, open.key, wish.names, seconds_now()) catch { Trouble { code, cause, wait: again } => {
+                    // Asking for the same one again would give the same one.
+                    forget_order(data, wish.id)?
+                    fail Trouble { code, cause, wait: again }
+                } }
+            }
+            _ => {
+                forget_order(data, wish.id)?
+                uncount_order(data, open.url)?
+                fail Trouble { code: "REQUEST_REFUSED", cause: "Let's Encrypt refused this request${if order.error is .Some(p) { " with this reason: ${shown(p.detail)}" } else { "" }}" }
+            }
+        }
+        if std.sys.Clock.now() >= end { fail Trouble { code: SILENT, cause: "Let's Encrypt did not finish the request in time" } }
+        std.sys.Clock.sleep(std.time.seconds(std.num.clamp(wait, 1, 30).to_i64()))
+    }
+}
+
+/// Sends the certificate request. False means that Let's Encrypt must be asked for the state first,
+/// because it refused: after a crash, it can have had the request already.
+priv fn finish(mut a: Acme, data: str, wish: Wish, path: str, mut open: OpenOrder, order: Order) -> bool needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    check_place(a, order.finalize)?
+    check_limit(data, wish, open.url)?
+    count_order(data, wish, open.url)?
+    open.finished += 1
+    save(path, open)?
+    let csr = try { certificate_request(read_key(open.key)?, wish.names)? } catch { KeyFault { .. } => fail no_key() }
+    try {
+        let _ = say(mut a, order.finalize, "{\"csr\":\"${b64url(csr)}\"}")?
+        true
+    } catch {
+        Trouble { code: "REQUEST_REFUSED", cause, wait } => {
+            if open.finished >= 3 {
+                forget_order(data, wish.id)?
+                uncount_order(data, open.url)?
+                fail Trouble { code: "REQUEST_REFUSED", cause, wait }
+            }
+            false
+        }
+        _ => ?,
+    }
+}
+
+/// Proves every name of the order through DNS, and removes the records again.
+priv fn prove(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Order) needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let done = try prove_all(mut a, data, c, wish, order)
+    // What cannot be removed now stays in the list, and is removed later.
+    clean_dns(data, c) ?? ()
+    if done is .Err(t) { fail t }
+}
+
+priv fn prove_all(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Order) needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let records: Vec<(str, str)> = []
+    let questions: Vec<(str, str)> = []
+    if order.authorizations.len() > wish.names.len() { fail damaged("an order") }
+    for url in order.authorizations {
+        let (proof, _) = read_proof(mut a, url)?
+        if proof.status == "valid" { continue }
+        // The answer only chooses between names that were asked for. The record gets the own name.
+        let .Some(at) = wish.names.find_index({ n => base_name(n) == base_name(proof.identifier.value) }) else { fail damaged("a question about another name") }
+        let .Some(q) = proof.challenges.find({ q => q.kind == "dns-01" }) else { fail Trouble { code: "REQUEST_REFUSED", cause: "Let's Encrypt does not take a proof through DNS for ${wish.names[at]}" } }
+        if !is_b64url(q.token) || q.token.len() > 256 { fail damaged("a question for a proof") }
+        let record = (base_name(wish.names[at]), dns_proof(a.key, q.token))
+        publish(data, c, record.0, record.1)?
+        records.push(record)
+        questions.push((url.clone(), q.url.clone()))
+    }
+    if records.is_empty() { return }
+    wait_until_visible(c, records)?
+    for q in questions {
+        let _ = say(mut a, q.1, "{}")?
+    }
+    let end = std.sys.Clock.now() + ATTEMPT_SECONDS * 1_000_000_000
+    for i in 0..questions.len() {
+        loop {
+            let (proof, wait) = read_proof(mut a, questions[i].0)?
+            if proof.status == "valid" { break }
+            if proof.status != "pending" && proof.status != "processing" {
+                let why: str = ""
+                for q in proof.challenges { if q.error is .Some(p) { why = " with this reason: ${shown(p.detail)}" } }
+                fail Trouble { code: "REQUEST_REFUSED", cause: "Let's Encrypt did not accept the proof for ${records[i].0}$why" }
+            }
+            if std.sys.Clock.now() >= end { fail Trouble { code: SILENT, cause: "Let's Encrypt did not check the proof in time" } }
+            std.sys.Clock.sleep(std.time.seconds(std.num.clamp(wait, 1, 30).to_i64()))
+        }
+    }
+}
+
+priv fn unfit(why: str) -> Trouble { Trouble { code: "CERTIFICATE_UNFIT", cause: "The certificate $why, so it was not used" } }
+
+/// Checks that a certificate fits its key and exactly these names, and is valid at `now`.
+fn check_certificate(chain: str, key: str, names: Vec<str>, now: i64) -> Issued fails { Trouble } {
+    let identity = tls.ServerIdentity.from_pem(std.bytes.of_str(chain), std.bytes.of_str(key), []) catch {
+        tls.ServerConfigError.KeyMismatch => fail unfit("does not belong to its key"),
+        _ => fail unfit("is damaged, or its chain is not complete"),
+    }
+    tls.ServerIdentity.wipe(move identity)
+    let ders = tls.cfg_chain_pem(std.bytes.of_str(chain)) catch { _ => fail unfit("is damaged") }
+    let cert = tls.Cert.parse(ders[0]) catch { tls.CertRejected { .. } => fail unfit("is damaged") }
+    let found: Vec<str> = []
+    for san in cert.sans(ders[0]) catch { tls.BadDer { .. } => fail unfit("is damaged") } { if san is .Dns(n) { found.push(std.text.lower(n)) } else { fail unfit("has something else than names") } }
+    found.sort()
+    found.dedup()
+    if found != sorted(names) { fail unfit("has other names than asked for") }
+    if now < cert.not_before { fail unfit("is not valid yet") }
+    if now >= cert.not_after { fail unfit("has expired") }
+    Issued { chain: chain.clone(), key: key.clone(), not_before: cert.not_before, not_after: cert.not_after }
+}

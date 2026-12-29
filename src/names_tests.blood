@@ -1,0 +1,30 @@
+namespace sigillum
+
+test "a wildcard covers exactly one part" {
+    assert covers("*.home.example", "photos.home.example")
+    assert covers("*.home.example", "*.home.example")
+    assert !covers("*.home.example", "home.example")
+    assert !covers("*.home.example", "a.b.home.example")
+    assert !covers("*.home.example", "*.b.home.example")
+    assert !covers("*.home.example", ".home.example")
+    assert !covers("*.home.example", "xhome.example")
+    assert !covers("home.example", "photos.home.example")
+    assert !covers("photos.home.example", "*.home.example")
+}
+
+test "only plain names in lower case are names" {
+    for good in ["home.example", "*.home.example", "a-b.c1.example", "xn--bcher-kva.example"] { assert is_name(good) }
+    for bad in ["", "example", "*.example", "*", "*.*.home.example", "a.*.example", "Home.example", "home.example.", ".home.example", "home..example", "-a.example", "a-.example", "a_b.example", "home.example\n", "home.example\"", "home example", "192.168.1.5", "bücher.example", "home.example:443", "home.example/x"] { assert !is_name(bad) }
+}
+
+test "a name is refused unless every name is allowed" {
+    let allowed: Vec<str> = ["*.home.example"]
+    assert not_allowed(allowed, ["*.home.example", "a.home.example"]) == .None
+    assert not_allowed(allowed, ["a.home.example", "home.example"]) == .Some("home.example")
+    assert not_allowed([], ["a.home.example"]) == .Some("a.home.example")
+}
+
+test "a wildcard and the name `wildcard` have different folders" {
+    assert folder_of("*.home.example") == "_.home.example"
+    assert folder_of("a.home.example") == "a.home.example"
+}

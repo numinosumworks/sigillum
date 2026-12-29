@@ -1,0 +1,40 @@
+namespace sigillum
+
+test "lengths are written as DER wants them" {
+    assert der(0x04, [1u8, 2]) == [4u8, 2, 1, 2]
+    assert der(0x04, Vec.filled<u8>(127, 0)).slice(0, 2) == [4u8, 127]
+    assert der(0x04, Vec.filled<u8>(200, 0)).slice(0, 3) == [4u8, 0x81, 200]
+    assert der(0x04, Vec.filled<u8>(300, 0)).slice(0, 4) == [4u8, 0x82, 1, 44]
+}
+
+test "a key survives being saved" {
+    provide { std.sys.Random.Live } {
+        let k = make_key()?
+        let again = read_key(key_pem(k)?)?
+        assert again.d == k.d && again.point == k.point
+        assert (try read_key("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")).is_err()
+    }
+}
+
+test "a signature fits its key and message, and no other" {
+    provide { std.sys.Random.Live } {
+        let k = make_key()?
+        let message = std.bytes.of_str("hello")
+        let s = sign(k, message)?
+        assert (try tls.ecdsa_verify(.P256, k.point, std.crypto.sha256(message), s)).is_ok()
+        assert (try tls.ecdsa_verify(.P256, k.point, std.crypto.sha256(std.bytes.of_str("hullo")), s)).is_err()
+        assert (try tls.ecdsa_verify(.P256, make_key()?.point, std.crypto.sha256(message), s)).is_err()
+        assert raw_signature(s)?.len() == 64
+    }
+}
+
+test "short numbers in a signature are filled up on the left" {
+    let raw = raw_signature([0x30u8, 0x07, 0x02, 0x01, 0x05, 0x02, 0x02, 0x00, 0x80])?
+    assert raw.len() == 64 && raw[31] == 5 && raw[63] == 0x80 && raw[0] == 0 && raw[32] == 0
+}
+
+test "the fingerprint of a key is the one from RFC 7638 for its fields" {
+    let k = Key { d: [0; 32], point: Vec.filled<u8>(65, 0) }
+    assert public_jwk(k) == "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"y\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}"
+    assert fingerprint(k).len() == 43
+}
