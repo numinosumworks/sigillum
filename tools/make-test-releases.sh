@@ -39,4 +39,4 @@ make ends 0.3.0 main.blood 's|^priv fn run_serve(.*{$|&\n    std.sys.Fs.remove("
 # Runs, and never answers.
 make silent 0.3.0 main.blood 's|^priv fn run_serve(.*{$|&\n    std.sys.Clock.sleep(std.time.millis(3600000))|'
 # Answers, but looks for its data in another place.
-make forgets 0.3.0 serve.blood 's|data: "/var/lib/sigillum"|data: "/var/lib/sigillum/new"|'
+make forgets 0.3.0 serve.blood 's|data: str = "/var/lib/sigillum"|data: str = "/var/lib/sigillum/new"|'
