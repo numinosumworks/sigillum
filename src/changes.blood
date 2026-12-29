@@ -83,7 +83,7 @@ enum Saving { Fast, Flushed }
 /// Adds a line at the end of a file. A line that was cut off by a crash stays apart from it, and one
 /// that cannot be written whole is taken back.
 fn add_line(root: str, file: str, text: str, how: Saving) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open("$root/$file", .ReadWriteCreate)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/$file"), .ReadWriteCreate, PRIVATE_MODE)?
     defer std.sys.Fs.close(move fd)?
     let size = std.sys.Fs.size(fd)?
     let last = std.bytes.Bytes.new()
