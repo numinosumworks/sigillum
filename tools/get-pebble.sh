@@ -18,6 +18,8 @@ get() {
     echo "$2  $folder/$1.tar.gz" | sha256sum -c -
     tar -xzf "$folder/$1.tar.gz" -C "$folder" --strip-components 3
     rm "$folder/$1.tar.gz"
+    # The archive does not mark it as a program.
+    chmod +x "$folder/$1"
 }
 get pebble "$pebble"
 get pebble-challtestsrv "$dns"
