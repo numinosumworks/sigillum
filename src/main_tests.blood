@@ -1,0 +1,5 @@
+namespace sigillum
+
+test "the version is one JSON object" {
+    assert std.json.Value.parse(version_json())?.get("name")? == .Str("sigillum")
+}

@@ -4,6 +4,13 @@ The owner approved [the design](docs/design.md) of Sigillum, and [the assignment
 
 Rule numbers such as G2 refer to the [shared rules for Blood projects](https://github.com/numinosumworks/.github/blob/main/blood/rules.md). Exceptions are in [RULES.md](RULES.md).
 
+## Checking your work
+
+- Use Blood 0.0.26 and the Blood skill from that same release (BL1).
+- `tools/check.sh` runs every quick check and exits 0 only when all of them pass.
+- While working, run `blood test <file>` on the files you changed.
+- Report a result only after you ran the command and read its output.
+
 ## Decisions
 
 - Read [docs/adr/](docs/adr/README.md) before you change something it covers.
