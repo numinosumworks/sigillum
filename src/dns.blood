@@ -9,7 +9,7 @@ pub struct Cloudflare { address: str, public_dns: str, key: str }
 /// A record that Sigillum made, or was about to make. It is saved before Cloudflare is asked, so that
 /// a crash never leaves a record that nobody knows.
 @derive(std.Json, std.Eq)
-pub struct MadeRecord { zone: str, name: str, value: str, time: i64, known: bool = false }
+pub struct MadeRecord { zone: str, name: str, value: str, time: i64 }
 
 @derive(std.Json)
 priv struct MadeRecords { records: Vec<MadeRecord> = [] }
@@ -96,7 +96,12 @@ priv fn find_zone(c: Cloudflare, name: str) -> str needs { Web } fails { Trouble
 priv fn find_records(c: Cloudflare, zone: str, name: str, value: str) -> Vec<DnsRecord> needs { Web } fails { Trouble } {
     let list = read_cloudflare<DnsRecordList>(ask_cloudflare(c, "", "/zones/$zone/dns_records?type=TXT&name=$name&per_page=100", "")?)?
     let found: Vec<DnsRecord> = []
-    for r in list.result { if r.kind == "TXT" && r.name == name && without_quotes(r.content) == value && is_id(r.id) { found.push(r.clone()) } }
+    for r in list.result {
+        if r.kind != "TXT" || r.name != name || without_quotes(r.content) != value { continue }
+        // Without its id, it cannot be removed, so it must not count as gone.
+        if !is_id(r.id) { fail Trouble { code: "ANSWER_DAMAGED", cause: "Cloudflare shows a record of Sigillum without a proper id, so it was not used" } }
+        found.push(r.clone())
+    }
     found
 }
 
@@ -116,9 +121,6 @@ priv fn publish(data: str, c: Cloudflare, host: str, value: str) needs { Web, st
         save_made(data, made)?
     }
     let _ = ask_cloudflare(c, "POST", "/zones/$zone/dns_records", "{\"type\":\"TXT\",\"name\":\"$name\",\"content\":\"\\\"$value\\\"\",\"ttl\":60,\"comment\":\"Made by Sigillum. It removes this record itself\"}")?
-    let now = made_records(data)?
-    for m in mut now { if m.name == name && m.value == value { m.known = true } }
-    save_made(data, now)?
 }
 
 /// Removes every record that Sigillum made and that is still there. A record counts as made by
@@ -129,9 +131,9 @@ fn clean_dns(data: str, c: Cloudflare) needs { Web, std.sys.Fs, std.sys.Clock } 
     for m in made_records(data)? {
         try {
             let is_gone = remove_record(c, m)?
-            // Cloudflare may still make a record whose answer never came.
+            // Cloudflare may still make a record whose answer never came, or not show one yet.
             let age = std.sys.Clock.wall().ns / 1_000_000_000 - m.time
-            if !m.known && !is_gone && age >= 0 && age < VISIBLE_SECONDS.to_i64() { continue }
+            if !is_gone && age >= 0 && age < VISIBLE_SECONDS.to_i64() { continue }
             save_made(data, made_records(data)?.filter { o => o != m })?
         } catch { Trouble { code, cause, wait } => if first.is_none() { first = .Some(Trouble { code, cause, wait }) } }
     }

@@ -13,7 +13,7 @@
 - **A list on disk** has each record before Cloudflare is asked to make it: its domain, name and text. After a crash, every record on the list is looked up and removed.
 - **What may be removed:** only a record whose name and text are both on the list, and whose name starts with `_acme-challenge.`. The text is a checksum over Sigillum's own key, so nobody else can have made the same one before. The id always comes from looking the record up again.
 - A record with that name and text that is already there and is not on the list is used, and not removed.
-- When the answer to making a record never came, the record stays on the list for ten minutes, because Cloudflare may still make it.
+- When Cloudflare does not show a record on the list, it stays there for ten minutes, because Cloudflare may still make it or be wrong.
 - **Visible** means that the public DNS service shows it over HTTPS. Sigillum waits at most ten minutes, with longer pauses each time.
 - The domain is looked up from the names that the owner allowed. Nothing in an answer chooses a name.
 
