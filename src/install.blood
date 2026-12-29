@@ -53,6 +53,8 @@ StateDirectoryMode=0700
 UMask=0027
 # Far more than it needs. A fault must not take the memory of the whole server.
 MemoryMax=256M
+# Newer versions of glibc give every thread memory in blocks of 2 MB on arm64: 85 MB in rest, not 6.
+Environment=GLIBC_TUNABLES=glibc.malloc.hugetlb=0
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict
