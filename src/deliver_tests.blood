@@ -1,0 +1,73 @@
+namespace sigillum
+
+fn pair(n: u64) -> Stored { Stored { chain: "chain $n", key: "key $n", names: ["a.home.example"], not_before: 0, not_after: 0, got: 0, real: true, directory: "" } }
+
+fn both(own: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { (std.sys.Fs.read_text("$own/fullchain.pem")?, std.sys.Fs.read_text("$own/privkey.pem")?) }
+
+test "files are handed over together, readable for the group only, and the one before stays for a while" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("deliver")?
+        defer t.close() ?? ()
+        let own = t.path()
+        for n in 1..=5u64 {
+            hand_over(own, pair(n))?
+            assert is_delivered(own, pair(n)) && !is_delivered(own, pair(n + 1))
+            assert both(own)? == ("chain $n", "key $n")
+        }
+        assert versions(own)? == [4, 5]
+        for name in ["fullchain.pem", "privkey.pem"] { assert std.sys.Fs.lstat("$own/current/$name")?.mode & 0o777 == 0o640 }
+        assert std.sys.Fs.lstat("$own/.v5")?.mode & 0o777 == 0o750
+    }
+}
+
+test "anything that is not exactly right is found, and handing over again repairs it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("deliver")?
+        defer t.close() ?? ()
+        let own = t.path()
+        hand_over(own, pair(1))?
+        for damage in 0..6u64 {
+            if damage == 0 { std.sys.Fs.remove("$own/privkey.pem")? }
+            if damage == 1 { std.sys.Fs.remove("$own/current")? }
+            if damage == 2 { std.sys.Fs.write("$own/current/privkey.pem", std.bytes.of_str("key 2"))? }
+            if damage == 3 {
+                std.sys.Fs.remove("$own/fullchain.pem")?
+                std.sys.Fs.write("$own/fullchain.pem", std.bytes.of_str("chain 1"))?
+            }
+            if damage == 4 { std.sys.Fs.write("$own/.current.part", std.bytes.of_str("left by a crash"))? }
+            if damage == 5 {
+                std.sys.Fs.remove("$own/current/privkey.pem")?
+                let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$own/current/privkey.pem"), .CreateNew, 0o600)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, std.bytes.of_str("key 1"))?
+            }
+            assert damage == 4 || !is_delivered(own, pair(1))
+            hand_over(own, pair(1))?
+            assert is_delivered(own, pair(1))
+        }
+    }
+}
+
+test "a link at a program is never followed to other files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("deliver")?
+        defer t.close() ?? ()
+        let own = "${t.path()}/own"
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.Fs.write("${t.path()}/victim", std.bytes.of_str("not touched"))?
+        for name in ["current", "privkey.pem", ".current.part"] { std.sys.Fs.symlink("${t.path()}/victim", "$own/$name")? }
+        hand_over(own, pair(1))?
+        assert is_delivered(own, pair(1)) && std.sys.Fs.read_text("${t.path()}/victim")? == "not touched"
+    }
+}
+
+test "only services can be in a group that reads keys" {
+    let users = "root:x:0:0::/root:/bin/sh\nnekyia:x:990:990::/:\nmiguel:x:1000:1000::/home/m:/bin/sh\nbot:x:991:991::/:\nnobody:x:65534:65534::/:\nodd:x:1002:970::/:\n"
+    let groups = "root:x:0:\nnekyia:x:990:miguel\nnekyia-keys:x:980:nekyia\nsigillum:x:985:bot\nshared:x:981:nekyia,miguel\nrobots:x:982:bot\nmain:x:970:\nempty:x:983:\n"
+    assert person_in(groups, users, "nekyia-keys").is_none() && person_in(groups, users, "empty").is_none()
+    assert person_in(groups, users, "shared") == .Some("miguel")
+    assert person_in(groups, users, "nekyia") == .Some("miguel")
+    // An agent can have a low number, and a person can have it as the main group.
+    assert person_in(groups, users, "robots") == .Some("bot")
+    assert person_in(groups, users, "main") == .Some("odd")
+}

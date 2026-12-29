@@ -1,0 +1,175 @@
+namespace sigillum
+
+const PLACE: Place = Place { data: "/data", services: Services {}, started: 0 }
+
+/// Nothing on the internet answers.
+layer Offline: Web {
+    fn send(_ask: Ask) -> Reply fails { Trouble } { fail Trouble { code: SILENT, cause: "There is no internet in this test" } }
+}
+
+fn as_user(uid: u32, tool: str, args: str, confirm: str) -> ChangeAnswer needs { Manage } fails { std.json.Bad } {
+    std.json.decode<ChangeAnswer>(Manage.call(Caller { uid, user: "u$uid" }, ToolCall { tool: tool.clone(), args: args.clone(), confirm: confirm.clone() }))?
+}
+
+/// Asks for a preview and confirms it.
+fn confirmed(uid: u32, tool: str, args: str) -> ChangeAnswer needs { Manage } fails { std.json.Bad } {
+    let preview = as_user(uid, tool, args, "")?
+    if !preview.ok || preview.confirm == "" { return preview }
+    as_user(uid, tool, args, preview.confirm)?
+}
+
+fn agent(tool: str, args: str) -> ChangeAnswer needs { Manage } fails { std.json.Bad } { confirmed(1000, tool, args)? }
+
+fn as_owner(tool: str, args: str) -> ChangeAnswer needs { Manage } fails { std.json.Bad } { confirmed(0, tool, args)? }
+
+fn asked(tool: str, args: str) -> str needs { Manage } { Manage.call(Caller { uid: 1000, user: "agent" }, ToolCall { tool: tool.clone(), args: args.clone() }) }
+
+fn naming(name: str) -> str { "{\"name\":\"$name\"}" }
+
+fn requesting(name: str) -> str { "{\"names\":[\"$name\"]}" }
+
+fn stopping(name: str) -> str { "{\"certificate\":\"$name\"}" }
+
+fn prepare() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for folder in ["/data/certificates", "/data/courses", "/data/orders", "/data/accounts", "/data/key-test", "/etc"] { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.Fs.write("/etc/passwd", std.bytes.of_str("root:x:0:0::/:\nnekyia:x:990:990::/:\nagent:x:1000:1000::/:\n"))?
+    std.sys.Fs.write("/etc/group", std.bytes.of_str("nekyia:x:990:agent\nnekyia-keys:x:980:nekyia\nmixed:x:981:nekyia,agent\nsigillum:x:985:agent\n"))?
+}
+
+test "an agent requests a certificate in two steps, for allowed names only" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        let refused = agent("request", requesting("photos.home.example"))?
+        assert refused.code == "NAME_NOT_ALLOWED" && refused.next[0] == Step { action: "sudo sigillum allow photos.home.example", needs: "owner" }
+        assert as_owner("allow", naming("*.home.example"))?.changed
+        let preview = as_user(1000, "request", requesting("photos.home.example"), "")?
+        assert preview.ok && !preview.changed && preview.confirm.len() == 16 && read_goals("/data")?.is_empty()
+        assert as_user(1000, "request", requesting("photos.home.example"), "0123456789abcdef")?.code == "PREVIEW_OUTDATED"
+        assert as_user(1000, "request", requesting("other.home.example"), preview.confirm)?.code == "PREVIEW_OUTDATED"
+        assert read_goals("/data")?.is_empty()
+        assert as_user(1000, "request", requesting("photos.home.example"), preview.confirm)?.changed
+        assert read_goals("/data")? == [Goal { id: "photos.home.example", names: ["photos.home.example"] }]
+        let again = agent("request", requesting("photos.home.example"))?
+        assert again.ok && !again.changed
+        for bad in ["home.example", "a.b.home.example", "x.other.example"] { assert agent("request", requesting(bad))?.code == "NAME_NOT_ALLOWED" }
+        for bad in ["", "*.example", "A.home.example", "../x.home.example", "a.home.example:80", "a b.home.example"] { assert agent("request", requesting(bad))?.code == "WRONG_USE" }
+        // The owner is asked by name too, so that no request goes around the boundary.
+        assert as_owner("request", requesting("home.example"))?.code == "NAME_NOT_ALLOWED"
+    }
+}
+
+test "only user number 0 is the owner" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        for (tool, args) in [("allow", naming("a.example")), ("disallow", naming("a.example")), ("live", "{\"on\":true}"), ("deliver", "{\"folder\":\"/srv/x\",\"group\":\"nekyia-keys\"}"), ("dns-key", ""), ("dns-key", "{\"key\":\"abcdefghijklmnopqrstuvwxyz\"}"), ("revoke", stopping("a.example")), ("resume", ""), ("limit", "{\"changes_an_hour\":100}"), ("backup", ""), ("restore", "{}")] {
+            for uid in [1u32, 1000, 4294967295] {
+                let answer = as_user(uid, tool, args, "")?
+                assert !answer.ok && answer.code == "APPROVAL_NEEDED" && answer.next[0].action.starts_with("sudo sigillum $tool") && answer.next[0].needs == "owner"
+            }
+        }
+        for file in ["settings.json", "dns-key", "change-limit.json"] { assert !std.sys.Fs.exists("/data/$file")? }
+        for args in ["{\"name\":\"a.example\",\"uid\":0}", "{\"name\":\"a.example\",\"user\":\"root\"}"] { assert as_user(1000, "allow", args, "")?.code == "WRONG_USE" }
+    }
+}
+
+test "undo takes back requests and stops, one after the other" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        assert agent("undo", "")?.code == "NOTHING_TO_UNDO"
+        assert as_owner("allow", naming("*.home.example"))?.changed
+        for name in ["a.home.example", "b.home.example"] { assert agent("request", requesting(name))?.changed }
+        assert read_goals("/data")?.map({ g => g.number }) == [1, 2]
+        assert agent("stop", stopping("a.home.example"))?.changed
+        assert read_goals("/data")?.filter({ g => g.renew }).len() == 1
+        assert agent("stop", stopping("c.home.example"))?.code == "CERTIFICATE_UNKNOWN"
+        assert agent("undo", "")?.changed && read_goals("/data")?.filter({ g => g.renew }).len() == 2
+        assert agent("undo", "")?.changed && read_goals("/data")?.len() == 1
+        assert agent("undo", "")?.changed && read_goals("/data")?.is_empty()
+        assert agent("undo", "")?.code == "NOTHING_TO_UNDO"
+    }
+}
+
+test "the emergency stop works at once, and only the owner lifts it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        assert as_owner("allow", naming("*.home.example"))?.changed
+        assert as_user(1000, "pause", "", "")?.changed
+        for (tool, args) in [("request", requesting("a.home.example")), ("undo", ""), ("doctor", "{\"repair\":true}"), ("allow", naming("a.example")), ("live", "{\"on\":true}")] { assert as_user(0, tool, args, "")?.code == "CHANGES_PAUSED" }
+        assert as_user(1000, "resume", "", "")?.code == "APPROVAL_NEEDED"
+        assert as_user(0, "resume", "", "")?.changed && agent("request", requesting("a.home.example"))?.changed
+    }
+}
+
+test "the change limit holds for tools, also after a restart, and not for the owner" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data") } {
+        prepare()?
+        provide { Manage.Server(PLACE) } {
+            assert as_owner("allow", naming("*.home.example"))?.changed
+            assert as_user(0, "limit", "{\"changes_an_hour\":2}", "")?.changed
+            for name in ["a.home.example", "b.home.example"] { assert agent("request", requesting(name))?.changed }
+            assert agent("request", requesting("c.home.example"))?.code == "CHANGE_LIMIT_REACHED"
+        }
+        provide { Manage.Server(PLACE) } {
+            assert agent("request", requesting("c.home.example"))?.code == "CHANGE_LIMIT_REACHED"
+            assert as_user(1000, "pause", "", "")?.changed && as_user(0, "resume", "", "")?.changed
+            assert as_owner("allow", naming("other.example"))?.changed
+        }
+    }
+}
+
+test "keys go only to groups without agents and people" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        let to = "{\"folder\":\"/etc/nekyia/certificates\",\"group\":\"GROUP\"}"
+        let wrong = as_owner("deliver", to.replace("GROUP", "nekyia"))?
+        assert wrong.code == "GROUP_NOT_SAFE" && wrong.next[0].action == "sudo sigillum deliver /etc/nekyia/certificates --group nekyia-keys"
+        assert as_owner("deliver", to.replace("GROUP", "mixed"))?.code == "GROUP_NOT_SAFE"
+        assert as_owner("deliver", to.replace("GROUP", "sigillum"))?.code == "GROUP_NOT_SAFE"
+        assert as_owner("deliver", to.replace("GROUP", "missing"))?.code == "DELIVERY_FAILED"
+        assert read_settings("/data")?.folders.is_empty()
+        assert as_owner("deliver", to.replace("GROUP", "nekyia-keys"))?.changed
+        assert read_settings("/data")?.folders == [Delivery { folder: "/etc/nekyia/certificates", group: "nekyia-keys" }]
+        for bad in ["relative", "/", "/a/../b", "/a b", "/a\\nb", "/a/"] { assert as_owner("deliver", "{\"folder\":\"$bad\",\"group\":\"nekyia-keys\"}")?.code == "WRONG_USE" }
+        // Somebody who joins later is found too.
+        std.sys.Fs.write("/etc/group", std.bytes.of_str("nekyia-keys:x:980:nekyia,agent\n"))?
+        assert known_faults("/data").any { f => f.code == "GROUP_NOT_SAFE" }
+    }
+}
+
+test "a backup has no key, and restore brings back what the owner chose" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.Fs.write("/data/dns-key", std.bytes.of_str("planted-dns-key-0123456789"))?
+        save_stored("/data", "a.home.example", Stored { chain: "chain", key: "planted-private-key", names: ["a.home.example"], not_before: 0, not_after: 9_000_000_000, got: 0, real: true, directory: "" })?
+        assert as_owner("allow", naming("*.home.example"))?.changed
+        for name in ["a.home.example", "b.home.example"] { assert agent("request", requesting(name))?.changed }
+        let saved = Manage.call(Caller { uid: 0, user: "root" }, ToolCall { tool: "backup" })
+        assert saved.contains("b.home.example") && !saved.contains("planted")
+        let before = read_goals("/data")?
+        assert agent("stop", stopping("a.home.example"))?.changed && as_owner("disallow", naming("*.home.example"))?.changed
+        assert as_owner("restore", saved)?.changed
+        assert read_goals("/data")? == before && read_settings("/data")?.allowed == ["*.home.example"]
+        assert std.sys.Fs.read_text("/data/dns-key")? == "planted-dns-key-0123456789"
+        for bad in ["", "{}", saved.replace("a.home.example", "A"), saved.replace("\"v\":1", "\"v\":2"), saved[..saved.len() - 1].clone()] { assert !as_owner("restore", bad)?.ok }
+        assert read_goals("/data")? == before
+    }
+}
+
+test "answers say what is wrong and what to do next, and never show a key" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        std.sys.Fs.write("/data/dns-key", std.bytes.of_str("planted-dns-key-0123456789"))?
+        save_stored("/data", "a.home.example", Stored { chain: "chain", key: "planted-private-key", names: ["a.home.example"], not_before: 0, not_after: 9_000_000_000, got: 0, real: true, directory: "" })?
+        assert as_owner("allow", naming("*.home.example"))?.changed && agent("request", requesting("a.home.example"))?.changed
+        for tool in ["status", "certificates", "explain", "doctor", "report"] {
+            let answer = asked(tool, "")
+            assert std.json.Value.parse(answer)?.get("ok")? == .Bool(true)
+            assert !answer.contains("planted")
+        }
+        assert asked("explain", "{\"about\":\"a.home.example\"}").contains("a.home.example")
+        assert !asked("report", "").contains("home.example")
+        assert asked("report", "{\"with_names\":true}").contains("home.example")
+        assert asked("doctor", "").contains(SILENT)
+        assert as_user(1000, "nothing", "", "")?.code == "UNKNOWN_COMMAND"
+    }
+}

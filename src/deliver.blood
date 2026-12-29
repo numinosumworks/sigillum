@@ -1,0 +1,192 @@
+namespace sigillum
+
+// Handing certificates over to other programs, as rule L8 agrees: each certificate has the folder
+// `<folder>/sigillum-NUMBER`, which belongs to Sigillum. Its files are links through `current`, and
+// `current` is a link to a hidden folder with one version of both files. Changing that link is one
+// single step on the disk. Whoever opens `current` once gets two files that belong together.
+
+/// What a program that gets certificates can read, and only its group.
+const SHARED_FOLDER: u32 = 0o750
+const SHARED_FILE: u32 = 0o640
+
+/// How it goes with one certificate in one folder.
+@derive(std.Json, std.Eq)
+pub struct Delivered {
+    folder: str,
+    id: str,
+    /// The folder of this certificate there.
+    path: str = "",
+    /// The checksum of the files that were written.
+    sum: str = "",
+    /// When they were written.
+    time: i64 = 0,
+    /// Why they are not there, or empty.
+    fault: str = "",
+}
+
+@derive(std.Json)
+struct DeliveredList { all: Vec<Delivered> = [] }
+
+fn delivered_file(data: str) -> str { "$data/delivered.json" }
+
+fn read_delivered(data: str) -> Vec<Delivered> needs { std.sys.Fs } { (load<DeliveredList>(delivered_file(data)) catch { Trouble { .. } => .None } ?? DeliveredList {}).all.clone() }
+
+priv fn files_sum(s: Stored) -> str { sha256_hex("${s.chain}${s.key}") }
+
+/// The folder of a certificate at a program.
+fn own_folder(folder: str, number: u64) -> str { "$folder/sigillum-$number" }
+
+/// Holds an empty folder for each folder of another program. Only root can change it.
+const MOUNTS: str = "/var/lib/sigillum-folders"
+
+/// Where systemd mounts the folder of a certificate for the service.
+fn mounted(folder: str, number: u64) -> str { "$MOUNTS/${sha256_hex(std.bytes.of_str(folder))[..12]}/$number" }
+
+/// The path at which this program reaches the folder of a certificate.
+priv fn reachable(folder: str, number: u64) -> str needs { std.sys.Fs } {
+    let mount = mounted(folder, number)
+    if std.sys.Fs.exists(mount) ?? false { mount } else { own_folder(folder, number) }
+}
+
+priv fn is_link(path: str, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.lstat(path)?.kind == .Symlink && std.sys.Fs.read_link(path)? == to }
+
+/// Whether both files are there and exactly right.
+priv fn is_delivered(own: str, s: Stored) -> bool needs { std.sys.Fs } {
+    try {
+        is_link("$own/fullchain.pem", "current/fullchain.pem")? && is_link("$own/privkey.pem", "current/privkey.pem")? && is_file("$own/current/fullchain.pem", s.chain)? && is_file("$own/current/privkey.pem", s.key)?
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+}
+
+priv fn is_file(path: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let st = std.sys.Fs.lstat(path)?
+    st.kind == .File && st.len == text.len() && st.mode & 0o777 == SHARED_FILE.to_u16() && std.sys.Fs.read_text(path)? == text
+}
+
+/// The hidden folders with a version of the files, by number.
+priv fn versions(own: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<u64> = []
+    for e in std.sys.Fs.list(own)? { if e.name.starts_with(".v") && number_in(e.name[2..]) is .Some(v) { found.push(v) } }
+    found.sort()
+    found
+}
+
+/// A number without anything else around it.
+fn number_in(text: str) -> Option<u64> {
+    if text == "" || text.len() > 18 { return .None }
+    let n: u64 = 0
+    for b in std.bytes.of_str(text) {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Puts a link at `path` in one step, also when something else is there.
+priv fn put_link(own: str, name: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = "$own/.$name.part"
+    // A crash can have left it.
+    std.sys.Fs.remove(part) ?? ()
+    std.sys.Fs.symlink(to, part)?
+    errdefer std.sys.Fs.remove(part) ?? ()
+    std.sys.Fs.rename(part, "$own/$name")?
+}
+
+/// Writes both files beside the ones in use, and then changes over in one step.
+fn hand_over(own: str, s: Stored) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = versions(own)?
+    let n: u64 = if before.is_empty() { 1 } else { before[before.len() - 1] + 1 }
+    let new = "$own/.v$n"
+    std.sys.Fs.create_dir_mode(new, SHARED_FOLDER)?
+    errdefer std.sys.Fs.remove_tree(new) ?? ()
+    for (name, text) in [("fullchain.pem", s.chain.clone()), ("privkey.pem", s.key.clone())] {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$new/$name"), .CreateNew, SHARED_FILE)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    flush_folder(new)?
+    put_link(own, "current", ".v$n")?
+    for name in ["fullchain.pem", "privkey.pem"] { if !(is_link("$own/$name", "current/$name") ?? false) { put_link(own, name, "current/$name")? } }
+    flush_folder(own)?
+    // The one before stays, for a program that is reading it now.
+    for v in before { if v != before[before.len() - 1] { std.sys.Fs.remove_tree("$own/.v$v") ?? () } }
+}
+
+/// Makes sure that every folder has every certificate, and repairs what is missing or damaged.
+fn deliver_all(data: str) needs { Log, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let settings = read_settings(data)?
+    let before = read_delivered(data)
+    let after: Vec<Delivered> = []
+    for d in settings.folders {
+        for id in stored_ids(data) {
+            let old = before.find({ o => o.folder == d.folder && o.id == id }) ?? Delivered { folder: d.folder.clone(), id: id.clone() }
+            let s = read_stored(data, id) catch { NoCertificate.Missing | NoCertificate.Damaged => {
+                // What was delivered before stays, until there is a new certificate.
+                after.push(old)
+                continue
+            } }
+            old.path = own_folder(d.folder, s.number)
+            after.push(deliver_one(data, d, s, old)?)
+        }
+    }
+    if after != before { save(delivered_file(data), DeliveredList { all: after })? }
+}
+
+priv fn deliver_one(data: str, d: Delivery, s: Stored, move old: Delivered) -> Delivered needs { Log, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let sum = files_sum(s)
+    let path = own_folder(d.folder, s.number)
+    let own = reachable(d.folder, s.number)
+    if is_delivered(own, s) {
+        if old.sum != sum { return Delivered { sum, time: seconds_now(), fault: "", ..old } }
+        return Delivered { fault: "", ..old }
+    }
+    let is_repair = old.sum == sum && old.fault == ""
+    if is_repair_stopped(data, path) { return Delivered { fault: "The files in $path were damaged again and again, so they are not repaired any more", ..old } }
+    if is_repair { note_repair(data, path)? }
+    try {
+        hand_over(own, s)?
+        log_event(Event { event: if is_repair { "files repaired" } else { "files delivered" }, about: path.clone() })
+        Delivered { sum, time: seconds_now(), fault: "", ..old }
+    } catch { std.sys.IoError { path: at, .. } => {
+        // The owner knows the folder, and not where it is mounted.
+        let fault = "Cannot write ${if at.starts_with(own) { "$path${at[own.len()..]}" } else { path.clone() }}"
+        if old.fault != fault { log_event(Event { event: "files not delivered", about: path.clone(), code: "DELIVERY_FAILED", cause: fault.clone() }) }
+        Delivered { fault, ..old }
+    } }
+}
+
+/// Hands over new certificates and repairs files until the program stops.
+fn watch_folders(data: str) needs { Log, std.sys.Fs, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        // The other task says what is wrong with the data folder.
+        deliver_all(data) ?? ()
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+
+/// The first person in the group, or `.None`. Only a service may be in a group that can read keys
+/// (rule S7). People and agents are users with a number from 1000, and all in the group of Sigillum.
+fn person_in(groups: str, users: str, group: str) -> Option<str> {
+    let (number, members) = group_line(groups, group)
+    let (_, agents) = group_line(groups, "sigillum")
+    for line in users.split("\n") {
+        let f = line.split(":")
+        if f.len() < 4 || f[0] == "root" { continue }
+        if !members.contains(f[0]) && !(number != "" && f[3] == number) { continue }
+        let uid = number_in(f[2]) ?? 0
+        if uid >= 1000 && uid != 65534 || agents.contains(f[0]) { return .Some(f[0].clone()) }
+    }
+    .None
+}
+
+/// The number and the members of a group, from lines such as `nekyia-keys:x:990:nekyia`.
+priv fn group_line(groups: str, name: str) -> (str, Vec<str>) {
+    for line in groups.split("\n") {
+        let f = line.split(":")
+        if f.len() == 4 && f[0] == name { return (f[2].clone(), f[3].trim().split(",")) }
+    }
+    ("", [])
+}
+
+/// Whoever is in this group and may not read keys.
+fn person_in_group(group: str) -> Option<str> needs { std.sys.Fs } { person_in(std.sys.Fs.read_text("/etc/group") ?? "", std.sys.Fs.read_text("/etc/passwd") ?? "", group) }

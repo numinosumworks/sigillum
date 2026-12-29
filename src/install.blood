@@ -1,0 +1,468 @@
+namespace sigillum
+
+// After Nekyia, src/install.blood, commit 3031ece.
+
+const PROGRAM: str = "/usr/local/bin/sigillum"
+/// The version before, for `rollback`.
+const SPARE: str = "/usr/local/lib/sigillum/previous"
+/// The version before while an upgrade runs. When it is there at another time, an upgrade was cut off,
+/// and nobody has checked the version in use.
+const UNCHECKED: str = "/usr/local/lib/sigillum/previous.old"
+const UNIT: str = "/etc/systemd/system/sigillum.service"
+/// Where the service finds the folders of `deliver`. It may not walk through the folder of another
+/// program, so systemd mounts only its own ones here.
+const FOLDERS_UNIT: str = "/etc/systemd/system/sigillum.service.d/folders.conf"
+const DATA: str = "/var/lib/sigillum"
+/// What Sigillum knew before the upgrade that runs now. Only root can read it, and it goes afterwards.
+const STATE_BEFORE: str = "/var/lib/sigillum-before"
+/// The log of changes to the server itself. Only root may change this folder: in the data folder,
+/// a service that was taken over could put a link there and let root write elsewhere.
+const SYSTEM_LOGS: str = "/var/log/sigillum"
+const SYSTEM_LOG: str = "system-changes.log"
+/// How long a new version has until it answers.
+const HEALTHY_NS: u64 = 30_000_000_000
+const SYSTEM_NS: u64 = 180_000_000_000
+
+const INSTALL: str = "install"
+const UPGRADE: str = "upgrade"
+const ROLLBACK: str = "rollback"
+const UNINSTALL: str = "uninstall"
+
+/// The service. It can change its own folder and those of `deliver`, and nothing else.
+const SERVICE: str = """
+[Unit]
+Description=Sigillum, certificates for homelabs
+Documentation=https://github.com/numinosumworks/sigillum
+After=network-online.target
+Wants=network-online.target
+# After three restarts within an hour, it stays off until somebody looks.
+StartLimitIntervalSec=3600
+StartLimitBurst=4
+
+[Service]
+User=sigillum
+Group=sigillum
+ExecStart=/usr/local/bin/sigillum serve
+Restart=always
+RestartSec=1
+TimeoutStopSec=90
+RuntimeDirectory=sigillum
+StateDirectory=sigillum
+StateDirectoryMode=0700
+# The files for other programs must be readable for their group.
+UMask=0027
+# Far more than it needs. A fault must not take the memory of the whole server.
+MemoryMax=256M
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+/// Whether an administrator runs this program. The files below are protected by the system; this only
+/// gives a clear answer.
+fn is_administrator() -> bool needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/self/status") ?? "").lines() { if line.starts_with("Uid:") { return line.split("\t").get_cloned(2) == .Some("0") } }
+    false
+}
+
+fn run_system(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Unfit } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = SYSTEM_NS
+    try { std.sys.Process.run(cmd)?.stdout } catch {
+        std.sys.IoError { .. } => fail Unfit { why: "$program cannot be started, or did not finish" },
+        std.sys.Nonzero { .. } => fail Unfit { why: "$program ${args[0]} did not work" },
+    }
+}
+
+fn has_user() -> bool needs { std.sys.Process } { (run_system("getent", ["passwd", "sigillum"]) ?? "") != "" }
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Puts a program in its place in one step, so that there is always a whole one.
+fn put_program(from: str, to: str) needs { std.sys.Process } fails { Unfit } {
+    let _ = run_system("install", ["-D", "-m", "0755", "-o", "root", "-g", "root", from.clone(), "$to.part"])?
+    let _ = run_system("mv", ["-f", "$to.part", to.clone()])?
+}
+
+fn write_unit(text: str) needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    std.sys.Fs.write_durable(UNIT, std.bytes.of_str(text), .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "$UNIT cannot be written" } }
+    let _ = run_system("systemctl", ["daemon-reload"])?
+}
+
+/// Starts the service anew. Starts by the owner do not count as crashes.
+fn restart_service() needs { std.sys.Process } fails { Unfit } {
+    let _ = run_system("systemctl", ["reset-failed", "sigillum"]) ?? ""
+    let _ = run_system("systemctl", ["restart", "sigillum"])?
+}
+
+/// What the program at `path` says about itself.
+@derive(std.Json)
+struct ProgramInfo { ok: bool, name: str, version: str }
+
+fn version_of(path: str) -> str needs { std.sys.Process } fails { Unfit } {
+    let said = run_system(path, ["version"])?
+    let info = std.json.decode<ProgramInfo>(said) catch { std.json.Bad { .. } => fail Unfit { why: "The program does not say its version" } }
+    if info.name != "sigillum" { fail Unfit { why: "The program is not Sigillum" } }
+    info.version.clone()
+}
+
+fn current_status() -> Option<StatusReport> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } { current_status_at(DEFAULT_SOCKET) }
+
+fn current_status_at(socket: str) -> Option<StatusReport> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (code, answer) = ask_tool(socket, ToolCall { tool: "status" })
+    if code != 0 { return .None }
+    (try std.json.decode<StatusReport>(answer)).ok()
+}
+
+/// Why the service is not as it should be: it answers with this version, and knows every name and
+/// certificate that it knew before. `.None` when all is well.
+fn missing_in(now: Option<StatusReport>, version: str, before: Option<StatusReport>) -> Option<str> {
+    let .Some(s) = now else { return .Some("Version $version does not answer") }
+    if s.version != version { return .Some("Another version answers than $version") }
+    if s.faults.any({ f => f.code == "DATA_UNREADABLE" }) && !(before is .Some(b) && b.faults.any({ f => f.code == "DATA_UNREADABLE" })) { return .Some("Version $version cannot read the data folder") }
+    let .Some(b) = before else { return .None }
+    for a in b.allowed { if !s.allowed.contains(a) { return .Some("Version $version does not know the allowed name $a") } }
+    for c in b.certificates { if !s.certificates.any({ d => d.certificate == c.certificate }) { return .Some("Version $version does not know the certificate ${c.certificate}") } }
+    .None
+}
+
+fn wait_healthy(version: str, before: Option<StatusReport>) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unfit } {
+    let end = std.sys.Clock.now() + HEALTHY_NS
+    let why: str = ""
+    while std.sys.Clock.now() < end {
+        let .Some(missing) = missing_in(current_status(), version, before) else { return }
+        why = missing.clone()
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    fail Unfit { why }
+}
+
+/// Copies what Sigillum knows, for the case that a new version damages it.
+fn save_state() needs { std.sys.Process } fails { Unfit } {
+    let _ = run_system("rm", ["-r", "-f", STATE_BEFORE])?
+    let _ = run_system("install", ["-d", "-m", "0700", STATE_BEFORE])?
+    let _ = run_system("cp", ["-a", DATA, "$STATE_BEFORE/data"])?
+}
+
+/// Puts that copy back. The service must not run.
+fn put_state_back() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    let part = "$DATA.part"
+    let old = "$DATA.old"
+    let was_paused = exists("$DATA/paused.json")
+    let _ = run_system("rm", ["-r", "-f", part.clone(), old.clone()])?
+    let _ = run_system("cp", ["-a", "$STATE_BEFORE/data", part.clone()])?
+    // An emergency stop that began meanwhile stays on. An empty file counts too.
+    if was_paused && !exists("$part/paused.json") { let _ = run_system("install", ["-m", "0600", "-o", "sigillum", "-g", "sigillum", "/dev/null", "$part/paused.json"])? }
+    let _ = run_system("mv", ["-T", "-f", DATA, old.clone()])?
+    let _ = run_system("mv", ["-T", "-f", part, DATA]) catch { Unfit { why } => {
+        let _ = run_system("mv", ["-T", "-f", old, DATA]) ?? ""
+        fail Unfit { why }
+    } }
+    let _ = run_system("rm", ["-r", "-f", old]) ?? ""
+}
+
+/// Uses the program at `candidate` instead of the one now. When it is not healthy, the one before
+/// comes back. What Sigillum knows stays, because it can have asked for a certificate meanwhile. Only
+/// when the version before cannot use that any more, the copy comes back too.
+fn change_program(candidate: str, version: str, before: Option<StatusReport>) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unfit } {
+    let unit = run_system(candidate, ["unit"])?
+    // When the last upgrade was cut off, the program there now was never checked, and this one was.
+    let is_cut_off = exists(UNCHECKED)
+    let unit_before = if is_cut_off { run_system(UNCHECKED, ["unit"]) ?? SERVICE } else { std.sys.Fs.read_text(UNIT) ?? SERVICE }
+    save_state()?
+    defer { let _ = run_system("rm", ["-r", "-f", STATE_BEFORE]) ?? "" }
+    if !is_cut_off { put_program(PROGRAM, UNCHECKED)? }
+    try {
+        put_program(candidate, PROGRAM)?
+        write_unit(unit)?
+        restart_service()?
+        wait_healthy(version, before)?
+    } catch { Unfit { why } => {
+        let _ = run_system("systemctl", ["stop", "sigillum"]) ?? ""
+        // A move needs no space on a full disk.
+        let _ = run_system("mv", ["-f", UNCHECKED, PROGRAM]) catch { Unfit { .. } => fail Unfit { why: "$why. The version before could not be put back. Try it with sudo sigillum rollback" } }
+        let old = version_of(PROGRAM) ?? ""
+        let is_well = try {
+            write_unit(unit_before)?
+            restart_service()?
+            wait_healthy(old, before)?
+        }
+        if is_well.is_err() {
+            try {
+                let _ = run_system("systemctl", ["stop", "sigillum"])?
+                put_state_back()?
+                restart_service()?
+                wait_healthy(old, before)?
+            } catch { Unfit { why: also } => fail Unfit { why: "$why. The version before was put back, but is not well either: $also" } }
+        }
+        fail Unfit { why: "$why. Version $old runs again" }
+    } }
+    if (version_of(UNCHECKED) ?? "") == version { std.sys.Fs.remove(UNCHECKED) ?? () } else { let _ = run_system("mv", ["-f", UNCHECKED, SPARE])? }
+}
+
+/// Who started `sudo`, for the log. The rights never depend on this.
+fn log_system(effects: Effects, result: str) needs { std.sys.Fs, std.sys.Clock } {
+    let line = Change { time: std.time.format_rfc3339(std.sys.Clock.wall()), user: "root", via: "command", action: effects.action.clone(), target: effects.target.clone(), lines: if result == "" { effects.lines.clone() } else { [] }, result: result.clone() }
+    add_line(SYSTEM_LOGS, SYSTEM_LOG, std.json.encode(line), .Flushed) ?? ()
+}
+
+/// The preview, when `confirm` is not the value for exactly these effects.
+fn unless_confirmed(effects: Effects, warnings: Vec<str>, command: str, confirm: str) -> Option<str> {
+    let expected = sha256_hex(std.json.encode(effects))[..16].clone()
+    if confirm == expected { return .None }
+    let is_old = confirm != ""
+    .Some(std.json.encode(ChangeAnswer { v: 1, ok: !is_old, code: if is_old { "PREVIEW_OUTDATED" } else { "" }, cause: if is_old { "The effects are not those of the preview that was confirmed, so nothing was changed" } else { "" }, effects: .Some(effects.clone()), confirm: expected, warnings: warnings.clone(), next: [Step { action: "$command --confirm $expected", needs: "owner" }] }))
+}
+
+fn done_answer(effects: Effects, warnings: Vec<str>) -> str { std.json.encode(ChangeAnswer { v: 1, ok: true, changed: true, effects: .Some(effects.clone()), warnings: warnings.clone() }) }
+
+fn stopped(code: str, cause: str, action: str) -> Refused { Refused { code: code.clone(), cause: cause.clone(), next: [Step { action: action.clone(), needs: "owner" }] } }
+
+/// Logs the change, makes it, and logs how it ended.
+fn with_log(effects: Effects, code: str, action: str, work: || -> Result<(), Unfit>) needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    log_system(effects, "")
+    if work() is .Err(e) {
+        log_system(effects, "failed: ${e.why}")
+        fail stopped(code, e.why, action)
+    }
+    log_system(effects, "done")
+}
+
+const LOOK_AT_LOG: str = "sudo journalctl --unit=sigillum --lines=50"
+
+/// `sudo sigillum install`, which `install.sh` runs after it checked the release.
+fn install_service() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    if exists(UNIT) && exists(PROGRAM) {
+        let there = version_of(PROGRAM) ?? "unknown"
+        return std.json.encode(ChangeAnswer { v: 1, ok: true, warnings: if there == VERSION { [] } else { ["Version $there is installed already. Change it with sudo sigillum upgrade --file PATH"] } })
+    }
+    if !exists("/run/systemd/system") { fail stopped("INSTALL_FAILED", "This server does not use systemd", "install Sigillum on Debian or Ubuntu") }
+    if !exists("/usr/bin/curl") { fail stopped("CURL_MISSING", "The program curl is missing. Nothing was changed", "sudo apt install curl") }
+    let effects = Effects { action: INSTALL, target: VERSION, lines: ["Installed Sigillum $VERSION as the service sigillum. It opens no port, and gets no certificate until the owner allows a name"] }
+    try {
+        if !has_user() { let _ = run_system("useradd", ["--system", "--user-group", "--home-dir", DATA, "--no-create-home", "--shell", "/usr/sbin/nologin", "sigillum"])? }
+        let _ = run_system("install", ["-d", "-m", "0700", "-o", "sigillum", "-g", "sigillum", DATA])?
+        let _ = run_system("install", ["-d", "-m", "0755", "/etc/sigillum"])?
+        let _ = run_system("install", ["-d", "-m", "0750", "-o", "root", "-g", "root", SYSTEM_LOGS])?
+        put_program(std.sys.Process.self_path()?, PROGRAM)?
+        write_unit(SERVICE)?
+        log_system(effects, "")
+        let _ = run_system("systemctl", ["enable", "sigillum"])?
+        restart_service()?
+        wait_healthy(VERSION, .None)?
+    } catch {
+        Unfit { why } => {
+            remove_service() ?? ()
+            fail stopped("INSTALL_FAILED", "$why. The service was removed again", LOOK_AT_LOG)
+        }
+        std.sys.IoError { .. } => fail stopped("INSTALL_FAILED", "The program cannot find itself", "install again"),
+    }
+    log_system(effects, "done")
+    let warnings: Vec<str> = ["An agent must run as a user who cannot use sudo without a password. Let it use Sigillum with: sudo usermod --append --groups sigillum USER"]
+    std.json.encode(ChangeAnswer { v: 1, ok: true, changed: true, effects: .Some(effects), warnings, next: [Step { action: "sudo sigillum allow '*.home.example'", needs: "owner" }] })
+}
+
+fn remove_service() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    if exists(UNIT) {
+        let _ = run_system("systemctl", ["disable", "--now", "sigillum"])?
+        let _ = run_system("rm", ["-r", "-f", UNIT, std.path.parent(FOLDERS_UNIT) ?? FOLDERS_UNIT])?
+        let _ = run_system("systemctl", ["daemon-reload"])?
+        let _ = run_system("systemctl", ["reset-failed", "sigillum"]) ?? ""
+    }
+    let _ = run_system("rm", ["-r", "-f", PROGRAM, "/usr/local/lib/sigillum", MOUNTS, STATE_BEFORE, "$DATA.part", "$DATA.old"])?
+}
+
+/// The program that this server needs, as releases name it.
+fn processor() -> str needs { std.sys.Process } { if (run_system("uname", ["-m"]) ?? "").trim() == "aarch64" { "arm64" } else { "x86_64" } }
+
+fn not_while_paused() needs { std.sys.Fs } fails { Refused } {
+    if read_pause(DATA).is_some() { fail Refused { code: "CHANGES_PAUSED", cause: PAUSED_CAUSE, next: [ask_to_lift()] } }
+}
+
+fn must_be_installed() needs { std.sys.Fs } fails { Refused } {
+    if !exists(PROGRAM) || !exists(UNIT) { fail stopped("NOT_INSTALLED", "Sigillum is not installed as a service here", "run install.sh of the release") }
+}
+
+fn upgrade_program(file: str, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    must_be_installed()?
+    not_while_paused()?
+    let invalid = "download the release again from the page of Sigillum"
+    let release = try {
+        if std.sys.Fs.stat(file)?.len > MAX_RELEASE { fail Unfit { why: "The file is too large for a release" } }
+        read_release(std.sys.Fs.read(file)?, RELEASE_KEY)?
+    } catch {
+        Unfit { why } => fail stopped("RELEASE_INVALID", why, invalid),
+        std.sys.IoError { .. } => fail stopped("RELEASE_INVALID", "The file cannot be read", invalid),
+    }
+    let own = version_of(PROGRAM) catch { Unfit { .. } => "0.0.0" }
+    if release.processor != processor() { fail stopped("RELEASE_INVALID", "This release is for the processor ${release.processor}", invalid) }
+    if release.version == own && !exists(UNCHECKED) { return std.json.encode(ChangeAnswer { v: 1, ok: true }) }
+    if is_older(release.version, own) { fail stopped("RELEASE_INVALID", "Version ${release.version} is older than $own, which runs now", "sudo sigillum rollback") }
+    let effects = Effects { action: UPGRADE, target: release.version.clone(), lines: ["Changes Sigillum from version $own to ${release.version}", "Programs keep the certificates that they have", "If the new version is not healthy, version $own comes back by itself"] }
+    if unless_confirmed(effects, [], "upgrade --file ${shell_word(file)}", confirm) is .Some(preview) { return preview }
+    let before = current_status()
+    with_log(effects, "UPGRADE_FAILED", LOOK_AT_LOG) { =>
+        try {
+            let candidate = "$SPARE.new"
+            let _ = run_system("install", ["-d", "-m", "0755", "/usr/local/lib/sigillum"])?
+            std.sys.Fs.write_durable(candidate, release.program, .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "The new version cannot be written to the disk" } }
+            defer std.sys.Fs.remove(candidate) ?? ()
+            let _ = run_system("chmod", ["0755", candidate.clone()])?
+            // A program for another processor fails here, before anything changes.
+            if version_of(candidate)? != release.version { fail Unfit { why: "The new program says another version than the release. Nothing was changed" } }
+            change_program(candidate, release.version, before)?
+        }
+    }?
+    done_answer(effects, [])
+}
+
+fn rollback_program(confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    must_be_installed()?
+    not_while_paused()?
+    let spare: str = if exists(UNCHECKED) { UNCHECKED } else { SPARE }
+    if !exists(spare) { fail stopped("NO_VERSION_BEFORE", "There is no version before this one on the server", "sudo sigillum status") }
+    let target = version_of(spare) catch { Unfit { why } => fail stopped("NO_VERSION_BEFORE", why, "sudo sigillum status") }
+    let own = version_of(PROGRAM) catch { Unfit { .. } => "that does not start" }
+    let effects = Effects { action: ROLLBACK, target: target.clone(), lines: ["Changes Sigillum from version $own back to $target", "Names, certificates and keys stay as they are now", "Programs keep the certificates that they have"] }
+    if unless_confirmed(effects, [], ROLLBACK, confirm) is .Some(preview) { return preview }
+    let before = current_status()
+    with_log(effects, "UPGRADE_FAILED", LOOK_AT_LOG) { => try {
+        let candidate = "$SPARE.new"
+        put_program(spare, candidate)?
+        defer std.sys.Fs.remove(candidate) ?? ()
+        change_program(candidate, target, before)?
+    } }?
+    done_answer(effects, [])
+}
+
+fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let has_service = exists(UNIT) || exists(PROGRAM)
+    let has_data = with_data && (exists(DATA) || exists("/etc/sigillum") || exists(SYSTEM_LOGS))
+    let effects = Effects { action: UNINSTALL, target: "sigillum", lines: [] }
+    if has_service { effects.lines.push("Stops Sigillum and removes its program and its service. No certificate is renewed any more") }
+    if has_data { effects.lines.push("Deletes $DATA, /etc/sigillum and $SYSTEM_LOGS, with all certificates, keys, allowed names and logs. This cannot be undone") } else if has_service { effects.lines.push("Keeps $DATA, /etc/sigillum and $SYSTEM_LOGS, with all certificates and keys") }
+    if !effects.lines.is_empty() { effects.lines.push("The files that other programs got stay, also the private keys") }
+    if effects.lines.is_empty() { return std.json.encode(ChangeAnswer { v: 1, ok: true }) }
+    if unless_confirmed(effects, [], if with_data { "uninstall --with-data" } else { UNINSTALL }, confirm) is .Some(preview) { return preview }
+    with_log(effects, "UNINSTALL_FAILED", "sudo sigillum uninstall") { => try {
+        // Stopped before root removes something in the folder of the service.
+        remove_service()?
+        if has_data {
+            let _ = run_system("rm", ["-r", "-f", DATA, "/etc/sigillum", SYSTEM_LOGS])?
+            if has_user() { let _ = run_system("userdel", ["sigillum"])? }
+            // The group outlives its user while an agent is a member.
+            if (run_system("getent", ["group", "sigillum"]) ?? "") != "" { let _ = run_system("groupdel", ["sigillum"])? }
+        }
+    } }?
+    done_answer(effects, [])
+}
+
+/// Makes the folders for `deliver`, as root, before the server is told. Without a valid preview,
+/// nothing happens here, and the server says why.
+fn prepare_delivery(socket: str, call: ToolCall) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
+    let args = read_args<DeliverArgs>(call) catch { std.json.Bad { .. } => return }
+    let (_, answer) = ask_tool(socket, ToolCall { tool: call.tool.clone(), args: call.args.clone() })
+    let preview = std.json.decode<ChangeAnswer>(answer) ?? ChangeAnswer { v: 1, ok: false }
+    if !is_administrator() || !preview.ok || preview.confirm != call.confirm { return }
+    let before = current_status_at(socket)
+    try {
+        if !args.off {
+            // Through a link, root would change another folder than the owner saw.
+            if exists(args.folder) && run_system("realpath", ["-e", args.folder.clone()])?.trim() != args.folder { fail Unfit { why: "There is a link in the path ${args.folder}" } }
+            if !exists(args.folder) { let _ = run_system("install", ["-d", "-m", "0750", "-o", "root", "-g", args.group.clone(), args.folder.clone()])? }
+            for n in 1..=MAX_GOALS {
+                let own = own_folder(args.folder, n)
+                // 2 in 2750: what the service writes there gets the group of the folder.
+                let kind: Option<std.sys.FileKind> = (try std.sys.Fs.lstat(own)).ok().map { move st => st.kind }
+                if kind is .Some(k) && k != .Dir { fail Unfit { why: "$own is not a folder" } }
+                let _ = run_system("install", ["-d", "-m", "2750", "-o", "sigillum", "-g", args.group.clone(), own.clone()])?
+                // After a change of the group, also for what is in it. A link itself is changed, never its target.
+                let _ = run_system("chown", ["-R", "-h", "-P", "sigillum:${args.group}", own])?
+            }
+        }
+        if exists(UNIT) && socket == DEFAULT_SOCKET {
+            let folders: Vec<str> = []
+            if before is .Some(b) { for f in b.folders { if f.folder != args.folder { folders.push(f.folder.clone()) } } }
+            if !args.off { folders.push(args.folder.clone()) }
+            let text = "[Service]\n"
+            for f in folders {
+                for n in 1..=MAX_GOALS {
+                    let mount = mounted(f, n)
+                    let _ = run_system("install", ["-d", "-m", "0755", MOUNTS, std.path.parent(mount) ?? MOUNTS, mount.clone()])?
+                    // With `-`, a folder that is gone does not stop the service.
+                    text.push("BindPaths=-${own_folder(f, n)}:$mount\n")
+                }
+            }
+            let _ = run_system("install", ["-d", "-m", "0755", std.path.parent(FOLDERS_UNIT) ?? ""])?
+            std.sys.Fs.write_durable(FOLDERS_UNIT, std.bytes.of_str(text), .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "$FOLDERS_UNIT cannot be written" } }
+            let _ = run_system("systemctl", ["daemon-reload"])?
+            restart_service()?
+            wait_healthy(VERSION, before)?
+        }
+    } catch { Unfit { why } => fail stopped("DELIVERY_FAILED", why, "sudo sigillum deliver ${shell_word(args.folder)} --group ${args.group}") }
+}
+
+fn system_usage(name: str) -> Option<str> {
+    match name {
+        "install" => .Some("sudo sigillum install"),
+        "upgrade" => .Some("sudo sigillum upgrade --file PATH [--confirm VALUE]"),
+        "rollback" => .Some("sudo sigillum rollback [--confirm VALUE]"),
+        "uninstall" => .Some("sudo sigillum uninstall [--with-data] [--confirm VALUE]"),
+        _ => .None,
+    }
+}
+
+/// The words of a command, ready to be passed on. Without the value of `--confirm`, because the owner
+/// must see the preview.
+fn words_of(args: [str]) -> str {
+    let text: str = ""
+    let is_value = false
+    for a in args {
+        if !is_value && !a.starts_with("--confirm") { text.push(" ${shell_word(a)}") }
+        is_value = a == "--confirm"
+    }
+    text
+}
+
+/// Runs a command that changes the server itself. It needs an administrator, and no running Sigillum.
+fn run_on_system(name: str, args: [str]) -> (u8, str) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let usage = system_usage(name) ?? ""
+    try {
+        let options = tool_options(args)?
+        let w = read_words(options.rest, ["--confirm", "--file"], ["--with-data"])?
+        let confirm = w.values.lookup("--confirm") ?? ""
+        let file = w.values.lookup("--file") ?? ""
+        if !w.plain.is_empty() || (file != "") != (name == UPGRADE) || (!w.marks.is_empty() && name != UNINSTALL) { fail WrongUse {} }
+        let answer = try {
+            if !is_administrator() { fail Refused { code: "APPROVAL_NEEDED", cause: "Only the owner can do this, as an administrator of the server", next: [Step { action: "sudo sigillum $name${words_of(args)}", needs: "owner" }] } }
+            match name {
+                "install" => install_service()?,
+                "upgrade" => upgrade_program(file, confirm)?,
+                "rollback" => rollback_program(confirm)?,
+                _ => uninstall_service(!w.marks.is_empty(), confirm)?,
+            }
+        } catch { Refused { code, cause, until, next } => refused(Refused { code, cause, until, next }) }
+        let is_ok = (std.json.decode<AnyAnswer>(answer) ?? AnyAnswer { ok: false }).ok
+        (if is_ok { 0 } else { 2 }, if options.json || !is_ok { answer } else { answer_text(name, answer, DEFAULT_SOCKET) ?? answer })
+    } catch { WrongUse { .. } => (2, failure("WRONG_USE", "Use: $usage [--json]", Step { action: "sudo sigillum $name", needs: "owner" })) }
+}

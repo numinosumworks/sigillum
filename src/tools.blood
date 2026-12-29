@@ -1,0 +1,254 @@
+namespace sigillum
+
+// `tool_options`, `read_words`, `run_command`, `change_text` and `ask_tool` are from Nekyia,
+// src/tools.blood, commit 74db12c.
+
+/// Where commands look for the server without `--socket`.
+const DEFAULT_SOCKET: str = "/run/sigillum/sigillum.sock"
+
+/// How a command reaches the server and answers. `rest` is what the command itself must know.
+@derive(std.Eq)
+struct ToolOptions { socket: str, json: bool, rest: Vec<str> = [] }
+
+/// Reads `[--socket PATH] [--json]` out of the arguments.
+fn tool_options(args: [str]) -> ToolOptions fails { WrongUse } {
+    let options = ToolOptions { socket: "", json: false }
+    let at: u64 = 0
+    while at < args.len() {
+        if args[at] == "--json" {
+            options.json = true
+        } else if args[at] == "--socket" {
+            at += 1
+            if at == args.len() || args[at] == "" || options.socket != "" { fail WrongUse {} }
+            options.socket = args[at].clone()
+        } else {
+            options.rest.push(args[at].clone())
+        }
+        at += 1
+    }
+    if options.socket == "" { options.socket = DEFAULT_SOCKET }
+    options
+}
+
+/// The words after a command: those without a name, options with a value, and options without one.
+struct Words { plain: Vec<str>, values: Map<str, str>, marks: Vec<str> }
+
+/// Reads the words of a command that knows these options. Each may be given once.
+fn read_words(rest: [str], values: Vec<str>, marks: Vec<str>) -> Words fails { WrongUse } {
+    let found = Words { plain: [], values: Map.new(), marks: [] }
+    let at: u64 = 0
+    while at < rest.len() {
+        let word = rest[at].clone()
+        at += 1
+        if marks.contains(word) && !found.marks.contains(word) {
+            found.marks.push(word)
+        } else if values.contains(word) && !found.values.contains(word) {
+            if at == rest.len() || rest[at] == "" { fail WrongUse {} }
+            found.values.insert(word, rest[at].clone())
+            at += 1
+        } else {
+            if word.starts_with("-") || word == "" { fail WrongUse {} }
+            found.plain.push(word)
+        }
+    }
+    found
+}
+
+fn number_of(text: str) -> u64 fails { WrongUse } { std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail WrongUse {} } }
+
+/// The request that a command makes. Every tool of the agents has a command here.
+fn command_call(name: str, rest: [str]) -> ToolCall fails { WrongUse } {
+    let (values, marks, least, most): (Vec<str>, Vec<str>, u64, u64) = match name {
+        "explain" => ([], [], 0, 1),
+        "doctor" => (["--confirm"], ["--repair"], 0, 0),
+        "request" => (["--confirm"], [], 1, MAX_NAMES),
+        "stop" | "revoke" | "allow" | "disallow" | "live" => (["--confirm"], [], 1, 1),
+        "undo" => (["--confirm"], [], 0, 0),
+        "deliver" => (["--confirm", "--group"], ["--off"], 1, 1),
+        "limit" => ([], [], 1, 1),
+        "report" => ([], ["--with-names"], 0, 0),
+        "backup" => ([], [], 1, 1),
+        "restore" => (["--confirm"], [], 1, 1),
+        _ => ([], [], 0, 0),
+    }
+    let w = read_words(rest, values, marks)?
+    if w.plain.len() < least || w.plain.len() > most { fail WrongUse {} }
+    let first = w.plain.get_cloned(0) ?? ""
+    let args: str = match name {
+        "explain" => std.json.encode(ExplainArgs { about: first }),
+        "doctor" => std.json.encode(DoctorArgs { repair: !w.marks.is_empty() }),
+        "request" => std.json.encode(RequestArgs { names: w.plain.clone() }),
+        "stop" | "revoke" => std.json.encode(StopArgs { certificate: first }),
+        "allow" | "disallow" => std.json.encode(NameArgs { name: first }),
+        "live" => {
+            if first != "on" && first != "off" { fail WrongUse {} }
+            std.json.encode(LiveArgs { on: first == "on" })
+        }
+        "deliver" => {
+            let group = w.values.lookup("--group") ?? ""
+            if (group == "") == w.marks.is_empty() { fail WrongUse {} }
+            std.json.encode(DeliverArgs { folder: first, group, off: !w.marks.is_empty() })
+        }
+        "limit" => std.json.encode(LimitArgs { changes_an_hour: number_of(first)? }),
+        "report" => std.json.encode(CollectArgs { with_names: !w.marks.is_empty() }),
+        _ => "",
+    }
+    ToolCall { tool: name.clone(), args, confirm: w.values.lookup("--confirm") ?? "" }
+}
+
+/// How a command is used, or `.None` when it does not exist.
+fn usage_of(name: str) -> Option<str> {
+    match name {
+        "status" | "certificates" | "pause" => .Some("sigillum $name"),
+        "explain" => .Some("sigillum explain [CERTIFICATE | NAME]"),
+        "doctor" => .Some("sigillum doctor [--repair [--confirm VALUE]]"),
+        "report" => .Some("sigillum report [--with-names]"),
+        "request" => .Some("sigillum request NAME... [--confirm VALUE]"),
+        "stop" => .Some("sigillum stop CERTIFICATE [--confirm VALUE]"),
+        "undo" => .Some("sigillum undo [--confirm VALUE]"),
+        "allow" | "disallow" => .Some("sudo sigillum $name NAME [--confirm VALUE]"),
+        "dns-key" => .Some("sudo sigillum dns-key"),
+        "live" => .Some("sudo sigillum live on|off [--confirm VALUE]"),
+        "deliver" => .Some("sudo sigillum deliver FOLDER --group GROUP | --off [--confirm VALUE]"),
+        "revoke" => .Some("sudo sigillum revoke CERTIFICATE [--confirm VALUE]"),
+        "backup" => .Some("sudo sigillum backup FOLDER"),
+        "restore" => .Some("sudo sigillum restore FILE [--confirm VALUE]"),
+        "resume" => .Some("sudo sigillum resume"),
+        "limit" => .Some("sudo sigillum limit NUMBER"),
+        _ => .None,
+    }
+}
+
+/// Runs the command of the tool `name` and returns the exit status and what to print. `doctor` ends
+/// with 1 when it found faults.
+fn run_command(name: str, args: [str]) -> (u8, str) needs { std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if system_usage(name).is_some() { return run_on_system(name, args) }
+    let .Some(usage) = usage_of(name) else { return (2, failure("UNKNOWN_COMMAND", "This command does not exist. There are status, certificates, explain, doctor, report, request, stop, undo, pause, and for the owner allow, disallow, dns-key, live, deliver, revoke, resume, limit, upgrade, rollback, backup, restore and uninstall", Step { action: "status", needs: "read" })) }
+    try {
+        let options = tool_options(args)?
+        let call = command_call(name, options.rest)?
+        if name == "restore" { call.args = std.sys.Fs.read_text(options.rest[0]) catch { std.sys.IoError { .. } | std.Malformed { .. } => return (2, failure("BACKUP_FAILED", "The file cannot be read", Step { action: "sudo sigillum restore FILE", needs: "owner" })) } }
+        if name == "dns-key" { return run_dns_key(options) }
+        if name == "deliver" && call.confirm != "" { prepare_delivery(options.socket, call) catch { Refused { code, cause, until, next } => return (2, refused(Refused { code, cause, until, next })) } }
+        let (code, answer) = ask_tool(options.socket, call)
+        if code != 0 { return (code, answer) }
+        if name == "report" { return save_report(".", answer, options.json) }
+        if name == "backup" { return save_backup(options.rest[0], answer, options.json) }
+        if name == "restore" { answer = answer.replace("restore FILE", "restore ${shell_word(options.rest[0])}") }
+        let status: u8 = if (try std.json.decode<HealthReport>(answer)) is .Ok(h) { if h.healthy { 0 } else { 1 } } else { 0 }
+        (status, if options.json { answer } else { answer_text(name, answer, options.socket) ?? answer })
+    } catch { WrongUse { .. } => (2, failure("WRONG_USE", "Use: $usage [--socket PATH] [--json]", Step { action: if usage.starts_with("sudo") { "sudo sigillum $name" } else { name.clone() }, needs: if usage.starts_with("sudo") { "owner" } else { "read" } })) }
+}
+
+/// Asks the owner for the DNS key. What is typed is not shown, and does not appear anywhere else.
+fn run_dns_key(options: ToolOptions) -> (u8, str) needs { std.sys.Stdio, std.sys.Tty, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (code, answer) = ask_tool(options.socket, ToolCall { tool: "dns-key" })
+    let preview = std.json.decode<ChangeAnswer>(answer) ?? ChangeAnswer { v: 1, ok: false }
+    if code != 0 || preview.confirm == "" { return (code, answer) }
+    let typed = try {
+        if std.sys.Stdio.is_tty(0) {
+            std.sys.Stdio.eprintln(change_text(ChangeAnswer { v: 1, ok: true, effects: preview.effects.clone() }, options.socket))
+            std.sys.Tty.prompt_no_echo("DNS key of Cloudflare (not shown, empty to stop): ", 1000)?.to_str()?.trim()
+        } else { std.sys.Stdio.read_all_bytes(1000)?.to_str()?.trim() }
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } => return (2, failure("WRONG_USE", "The key could not be read, so nothing was changed", Step { action: "sudo sigillum dns-key", needs: "owner" })) }
+    if typed == "" { return (2, failure("WRONG_USE", "No key was given, so nothing was changed", Step { action: "sudo sigillum dns-key", needs: "owner" })) }
+    let (status, result) = ask_tool(options.socket, ToolCall { tool: "dns-key", args: std.json.encode(KeyArgs { key: typed }), confirm: preview.confirm.clone() })
+    (status, if options.json || status != 0 { result } else { answer_text("dns-key", result, options.socket) ?? result })
+}
+
+/// The answer for people. A server of another version can answer in a way that this does not know.
+fn answer_text(name: str, answer: str, socket: str) -> Option<str> {
+    match name {
+        "status" => (try std.json.decode<StatusReport>(answer)).ok().map { move r => status_text(r) },
+        "certificates" => (try std.json.decode<CertificateList>(answer)).ok().map { move l => certificates_text(l) },
+        "explain" => (try std.json.decode<Explanation>(answer)).ok().map { move e => explain_text(e) },
+        _ => {
+            if (try std.json.decode<HealthReport>(answer)) is .Ok(h) { return .Some(health_text(h)) }
+            (try std.json.decode<ChangeAnswer>(answer)).ok().map { move a => change_text(a, socket) }
+        }
+    }
+}
+
+fn fault_text(f: FaultReport) -> str { "${f.code} ${quoted(f.about)}: ${quoted(f.cause)}. Next: ${next_text(f.next)}" }
+
+fn next_text(next: Vec<Step>) -> str { std.text.join(next.map { s => if s.needs == "owner" { "${s.action} (owner)" } else { s.action.clone() } }, ", or ") }
+
+fn status_text(r: StatusReport) -> str {
+    let lines: Vec<str> = ["Sigillum ${r.version}, running for ${r.running_seconds / 60} minutes"]
+    lines.push(if r.real_certificates { "New certificates are real ones" } else { "New certificates are only for tests, and no device trusts them. Next: sudo sigillum live on (owner)" })
+    lines.push(if r.allowed.is_empty() { "The owner has not allowed any name yet. Next: sudo sigillum allow NAME (owner)" } else { "Allowed names: ${listed(r.allowed)}" })
+    if !r.has_dns_key { lines.push("There is no DNS key yet. Next: sudo sigillum dns-key (owner)") }
+    if r.folders.is_empty() { lines.push("No program gets certificates yet. Next: sudo sigillum deliver FOLDER --group GROUP (owner)") }
+    for f in r.folders { lines.push("Certificates go to ${f.folder}, for the group ${f.group}") }
+    for c in r.certificates { lines.push("${c.certificate} for ${listed(c.names)}: ${c.state}${if c.days_left is .Some(d) { ", $d days left" } else { "" }}${if c.renews == "" { "" } else { ", renews at ${c.renews}" }}") }
+    if r.paused is .Some(p) { lines.push("Changes are paused${if p.since == "" { "" } else { " since ${quoted(p.since)} by ${quoted(p.by)}" }}. Certificates that exist are still renewed. Next: ${next_text(p.next)}") }
+    lines.push(if r.changes_left is .Some(left) { "Changes left this hour: $left of ${r.change_limit}" } else { "No changes are possible, because changes.log cannot be read" })
+    for f in r.faults { lines.push(fault_text(f)) }
+    std.text.join(lines, "\n")
+}
+
+fn certificates_text(l: CertificateList) -> str {
+    let lines: Vec<str> = []
+    for c in l.certificates {
+        lines.push("${c.certificate}: ${c.state}${if c.valid_until == "" { "" } else if c.is_real { ", real" } else { ", only a test" }}")
+        lines.push("  Names: ${listed(c.names)}")
+        if c.valid_until != "" { lines.push("  Valid until ${c.valid_until}") }
+        if c.renews != "" { lines.push("  Renews at ${c.renews}, because ${c.renews_because}") }
+        for u in c.used_by { lines.push("  Group ${u.group}: ${u.chain_file} and ${u.key_file}, ${if u.changed == "" { "not written yet" } else { "changed at ${u.changed}" }}${if u.cause == "" { "" } else { ". ${quoted(u.cause)}" }}") }
+    }
+    if lines.is_empty() { return "No certificates. Next: request NAME" }
+    std.text.join(lines, "\n")
+}
+
+fn explain_text(e: Explanation) -> str {
+    let lines: Vec<str> = e.facts.map { f => "- ${shown_line(f)}" }
+    for f in e.faults { lines.push(fault_text(f)) }
+    if !e.next.is_empty() { lines.push("Next: ${next_text(e.next)}") }
+    std.text.join(lines, "\n")
+}
+
+/// Without anything that a terminal could act on.
+priv fn shown_line(text: str) -> str {
+    let as_json = quoted(text)
+    as_json[1..as_json.len() - 1].clone().replace("\\\"", "\"")
+}
+
+fn health_text(h: HealthReport) -> str {
+    let lines: Vec<str> = ["Checked ${listed(h.checked)}"]
+    if h.healthy { lines.push("No faults found") }
+    for f in h.faults { lines.push(fault_text(f)) }
+    std.text.join(lines, "\n")
+}
+
+/// The answer to a change for people. A preview ends with the exact command that confirms it.
+fn change_text(a: ChangeAnswer, socket: str) -> str {
+    let lines: Vec<str> = []
+    if a.effects is .Some(effects) {
+        lines.push(if a.changed { "Done:" } else { "Nothing changed yet. This will happen:" })
+        for line in effects.lines { lines.push("- $line") }
+    } else {
+        lines.push("Nothing to change")
+    }
+    for warning in a.warnings { lines.push("Warning: $warning") }
+    if a.changed { for step in a.next { lines.push(if step.needs == "owner" { "Next: ${step.action}" } else { "To undo it: sigillum ${step.action}" }) } }
+    if a.confirm != "" {
+        let place = if socket == DEFAULT_SOCKET { "" } else { " --socket ${shell_word(socket)}" }
+        lines.push("To confirm: ${if a.next[0].needs == "owner" { "sudo " } else { "" }}sigillum ${a.next[0].action}$place")
+    }
+    std.text.join(lines, "\n")
+}
+
+@derive(std.Json, Copy)
+struct AnyAnswer { ok: bool }
+
+/// Asks the server. The exit status is 0 when it did what was asked, and 2 otherwise.
+fn ask_tool(socket: str, call: ToolCall) -> (u8, str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let answer = ask_server(socket, call)?
+        let is_ok = (std.json.decode<AnyAnswer>(answer) ?? AnyAnswer { ok: false }).ok
+        (if is_ok { 0 } else { 2 }, answer)
+    } catch {
+        ServerSilent { .. } => (2, failure("SERVER_NOT_RUNNING", "Nothing answers at $socket", Step { action: if socket == DEFAULT_SOCKET { "sudo systemctl restart sigillum" } else { "start sigillum serve, or name its socket with --socket" }, needs: "owner" })),
+        NotAllowed { .. } => (2, failure("NOT_ALLOWED", "This user may not open $socket", Step { action: "add the user to the group sigillum", needs: "owner" })),
+    }
+}

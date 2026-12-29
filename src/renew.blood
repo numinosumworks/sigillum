@@ -1,0 +1,177 @@
+namespace sigillum
+
+const DAY: i64 = 86_400
+/// From this time before the end, `status` warns.
+const WARN_SECONDS: i64 = 14 * 86_400
+/// How long to wait after each failed attempt in a row. The last one is repeated for ever.
+const PAUSES: [i64; 5] = [300, 900, 3600, 10_800, 21_600]
+
+/// The clock of Sigillum, some seconds ahead of that of the machine, for tests.
+pub layer ClockAhead(seconds: i64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: std.sys.Clock.wall().ns + seconds * 1_000_000_000 } }
+    ..
+}
+
+/// When to renew a certificate, and whether Let's Encrypt advised that moment.
+fn renew_time(s: Stored, advice: Option<Advice>, name: str) -> (i64, bool) {
+    let life = s.not_after - s.got
+    if advice is .Some(a) {
+        // Always the same moment in the window, so that asking again does not move it.
+        let sum = std.crypto.sha256(std.bytes.of_str(name))
+        let n: u64 = 0
+        for i in 0..6 { n = n * 256 + sum[i].to_u64() }
+        let at = a.start + (n % (a.end - a.start).to_u64()).to_i64()
+        // Advice that comes too late is no help. One in the past must not renew a new one for ever.
+        if at <= s.not_after - life / 6 { return (std.num.max(at, s.got + DAY), true) }
+    }
+    (s.not_after - life / 3, false)
+}
+
+/// What to ask for, and why.
+@derive(std.Eq)
+struct Want { names: Vec<str>, real: bool, why: str, is_repair: bool = false }
+
+/// What else matters for the decision to renew.
+@derive(Copy)
+struct Situation { now: i64, live: bool = false, is_paused: bool = false, is_revoked: bool = false }
+
+/// Decides whether a certificate must be asked for now. During the emergency stop, an existing one is
+/// still renewed, with the names it has (decision 0005).
+fn wanted_now(goal: Goal, found: Result<Stored, NoCertificate>, course: Course, at_this: Situation) -> Option<Want> {
+    let Situation { now, live, is_paused, is_revoked } = at_this
+    if !goal.renew { return .None }
+    let s = match found {
+        .Ok(s) => s.clone(),
+        .Err(.Damaged) => return .Some(Want { names: goal.names.clone(), real: live, why: "the stored copy is damaged", is_repair: true }),
+        .Err(.Missing) => return if is_paused { .None } else { .Some(Want { names: goal.names.clone(), real: live, why: "it was requested" }) },
+    }
+    // A real one never becomes a test certificate, because every app would break.
+    let real = s.real || live && !is_paused
+    let names = if is_paused { s.names.clone() } else { goal.names.clone() }
+    let (at, by_advice) = renew_time(s, course.advice, advice_id(s) ?? "")
+    let why: str = if s.names != names { "other names were requested" } else if is_revoked { "the one before was declared invalid" } else if s.real != real { "real certificates were turned on" } else if now >= at { if by_advice { "Let's Encrypt advised it" } else { "a third of its time is left" } } else { return .None }
+    .Some(Want { names, real, why })
+}
+
+/// The certificate itself, without the ones that signed it.
+fn first_der(chain: str) -> Vec<u8> fails { Trouble } {
+    let ders = tls.cfg_chain_pem(std.bytes.of_str(chain)) catch { _ => fail unfit("is damaged") }
+    if ders.is_empty() { fail unfit("is damaged") }
+    ders[0].clone()
+}
+
+/// The name that Let's Encrypt has for a certificate, or `.None` when it has none.
+fn advice_id(s: Stored) -> Option<str> { (try advice_of(s)).ok() }
+
+priv fn advice_of(s: Stored) -> str fails { Trouble, tls.BadDer } { advice_name(first_der(s.chain)?)? }
+
+/// Asks when to renew, at most as often as Let's Encrypt wants. Without an answer, the last one stays.
+priv fn update_advice(data: str, id: str, s: Stored, mut course: Course, now: i64) needs { Web, std.sys.Fs } fails { Trouble } {
+    if now < course.ask && course.ask <= now + DAY { return }
+    // When it does not answer, an hour is soon enough.
+    course.ask = now + 3600
+    if (try ask_advice(s.directory, first_der(s.chain)?)) is .Ok(found) {
+        course.advice = found
+        course.ask = now + (if found is .Some(a) { a.again.to_i64() } else { DAY })
+    }
+    save(course_file(data, id), course)?
+}
+
+/// Looks after one certificate, and gets a new one when that is needed.
+fn care_for(data: str, services: Services, settings: Settings, goal: Goal) needs { Web, Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let id = goal.id.clone()
+    let now = seconds_now()
+    let is_paused = read_pause(data).is_some()
+    let found = try read_stored(data, id)
+    let course = read_course(data, id)
+    let is_bad = if found is .Ok(s) { is_revoked(data, s)? } else { false }
+    if goal.renew && found is .Ok(s) && !is_bad { update_advice(data, id, s, mut course, now)? }
+    let .Some(want) = wanted_now(goal, found, course, Situation { now, live: settings.live, is_paused, is_revoked: is_bad }) else { return }
+    let wanted = sha256_hex("${std.json.encode(want.names)}${want.real}${std.json.encode(settings)}")
+    // A time that is far away comes from a wrong clock.
+    if course.wanted == wanted && now < course.next && course.next <= now + WEEK { return }
+    if want.is_repair {
+        if is_repair_stopped(data, id) { return }
+        note_repair(data, id)?
+    }
+    if course.wanted != wanted { course.failures = 0 }
+    course.wanted = wanted.clone()
+    course.begun += 1
+    // When the program itself fails each time, it must not ask again and again.
+    if course.begun > 5 { course.next = now + PAUSES[std.num.min(course.begun - 6, 4)] }
+    save(course_file(data, id), course)?
+    log_event(Event { event: "certificate requested", about: id.clone(), cause: want.why.clone() })
+    try {
+        let key = read_dns_key(data)?
+        if key == "" { fail Trouble { code: "DNS_KEY_MISSING", cause: "The owner has not given a DNS key yet" } }
+        let c = Cloudflare { address: services.cloudflare.clone(), public_dns: services.public_dns.clone(), key }
+        let directory = if want.real { services.letsencrypt.clone() } else { services.letsencrypt_test.clone() }
+        let replaces: str = if found is .Ok(s) && s.directory == directory && !is_bad { advice_id(s) ?? "" } else { "" }
+        let new = get_certificate(data, c, Wish { id: id.clone(), names: want.names.clone(), allowed: settings.allowed.clone(), directory: directory.clone(), real: want.real, replaces })?
+        save_stored(data, id, Stored { chain: new.chain.clone(), key: new.key.clone(), names: want.names.clone(), not_before: new.not_before, not_after: new.not_after, got: seconds_now(), real: want.real, directory, number: goal.number })?
+        // Only now, so that a crash in between asks for the same certificate again.
+        forget_order(data, id)?
+        save(course_file(data, id), Course { wanted, time: seconds_now() })?
+        log_event(Event { event: "certificate received", about: id.clone() })
+    } catch { Trouble { code, cause, wait } => {
+        if code == STOPPING {
+            course.begun = 0
+            return save(course_file(data, id), course)?
+        }
+        let time = seconds_now()
+        let pause = std.num.max(PAUSES[std.num.min(course.failures, 4)], wait.to_i64())
+        course.failures += 1
+        course.begun = 0
+        course.time = time
+        course.next = time + pause
+        course.trouble = .Some(Trouble { code: code.clone(), cause: cause.clone(), wait })
+        save(course_file(data, id), course)?
+        log_event(Event { event: "certificate not received", about: id.clone(), code, cause })
+    } }
+}
+
+/// Tells Let's Encrypt which certificates are invalid. What does not work now stays for the next time.
+fn revoke_waiting(data: str) needs { Web, Log, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    for r in read_revocations(data)? {
+        if r.told { continue }
+        try {
+            let a = open_account(data, r.directory)?
+            revoke_certificate(mut a, first_der(r.chain)?)?
+            log_event(Event { event: "certificate declared invalid", about: r.id.clone() })
+        } catch {
+            // Let's Encrypt refuses when it is invalid already.
+            Trouble { code: "REQUEST_REFUSED", cause, .. } => log_event(Event { event: "certificate declared invalid", about: r.id.clone(), code: "REQUEST_REFUSED", cause }),
+            _ => ?,
+        }
+        let all = read_revocations(data)?
+        for o in mut all { if o.chain == r.chain { o.told = true } }
+        save(revocations_file(data), Revocations { all })?
+    }
+}
+
+/// Gets and renews certificates until the program stops.
+fn watch_certificates(data: str, services: Services) needs { Web, Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let next_clean: u64 = 0
+    let last: str = ""
+    while !std.tasks.scope_cancelled() {
+        try {
+            let settings = read_settings(data)?
+            if std.sys.Clock.now() >= next_clean {
+                next_clean = std.sys.Clock.now() + 60_000_000_000
+                let key = read_dns_key(data)?
+                // Also what a test of a DNS key left behind.
+                if key != "" { for f in [data.clone(), "$data/key-test"] { clean_dns(f, Cloudflare { address: services.cloudflare.clone(), public_dns: services.public_dns.clone(), key: key.clone() }) ?? () } }
+                revoke_waiting(data) ?? ()
+            }
+            for g in read_goals(data)? {
+                if std.tasks.scope_cancelled() { return }
+                care_for(data, services, settings, g)?
+            }
+            last = ""
+        } catch { Trouble { code, cause, .. } => {
+            if cause != last { log_event(Event { event: "data not usable", about: "data folder", code, cause: cause.clone() }) }
+            last = cause
+        } }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
