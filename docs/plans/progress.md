@@ -16,14 +16,14 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 4 | Storing, handing over and renewing | built and tested on arm64, review is open |
 | 5 | Agent interface | built and tested on arm64, review is open |
 | 6 | Install, upgrade, rollback, uninstall | busy: 73 of 74 checks passed on Debian 13. The last one needed a test release that was missing, and has to run again |
-| 7 | Skills, documents, Nekyia, the fresh agent and the full list | busy: `docs/errors.md`, `docs/tools.md` and both skills are written |
+| 7 | Skills, documents, Nekyia, the fresh agent and the full list | documents and skills are written, the test with Nekyia and the fresh agent passed. Open: review, and the full list on the last commit |
 
 ## Testing and when it is done
 
 The list from [the design](../design.md). A box is ticked only after the command ran and passed.
 
-- **GitHub** means run 52547422725 of commit 81ea815, on x86-64 and arm64.
-- **Container** means a container on arm64 on 2026-12-29, with changes that were not committed yet. These still have to pass on GitHub.
+- **GitHub** means x86-64 and arm64. The runs `requests` 52551767201 (with `dns.py`) and `server` 52551767225 (with `renew.py` and `agent.py`) of the commit after 0cb71ea are green, so the points below that name these files passed there too.
+- **Container** means a container on arm64 on 2026-12-29.
 
 | | Point | Command that proves it | Last result |
 |---|---|---|---|
@@ -39,7 +39,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [x] | During an emergency stop, a certificate is still renewed | `python3 tests/renew.py target/sigillum target/pebble paused` | Container: passed, also after a restart |
 | [x] | Three weeks without internet cause a warning in time, and everything continues afterwards | `python3 tests/renew.py target/sigillum target/pebble without_internet` | Container: passed. A fault from day 60, a warning from day 76 of 90, and renewed by itself on day 81 |
 | [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py`, see `.github/workflows/install.yml` | not tested |
-| [ ] | A fresh agent gets a certificate into Nekyia and fixes three planted faults with only the operator skill | | not tested |
+| [x] | A fresh agent gets a certificate into Nekyia and fixes three planted faults with only the operator skill | `tests/fresh.py`, see [the result](../../evals/fresh-agent.md) | Container: passed. All ten points, with 4 changes |
 | [x] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | Container: passed. 2.5 MB, and 6.1 MB of memory |
 
 ## The agreement between the works (rule L8)
