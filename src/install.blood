@@ -9,8 +9,8 @@ const SPARE: str = "/usr/local/lib/sigillum/previous"
 /// and nobody has checked the version in use.
 const UNCHECKED: str = "/usr/local/lib/sigillum/previous.old"
 const UNIT: str = "/etc/systemd/system/sigillum.service"
-/// Where the service finds the folders of `deliver`. It may not walk through the folder of another
-/// program, so systemd mounts only its own ones here.
+/// Says which folders systemd mounts for the service. It may not walk through the folder of another
+/// program, so it gets only its own ones.
 const FOLDERS_UNIT: str = "/etc/systemd/system/sigillum.service.d/folders.conf"
 const DATA: str = "/var/lib/sigillum"
 /// What Sigillum knew before the upgrade that runs now. Only root can read it, and it goes afterwards.
@@ -270,6 +270,11 @@ fn install_service() -> str needs { std.sys.Process, std.sys.Fs, std.sys.Unix, s
         let _ = run_system("systemctl", ["enable", "sigillum"])?
         restart_service()?
         wait_healthy(VERSION, .None)?
+        // The data of an installation before can be there.
+        if current_status() is .Some(found) && !found.folders.is_empty() {
+            mount_folders(found.folders.map { f => f.folder.clone() })?
+            wait_healthy(VERSION, .Some(found))?
+        }
     } catch {
         Unfit { why } => {
             remove_service() ?? ()
@@ -377,8 +382,26 @@ fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Proce
     done_answer(effects, [])
 }
 
+/// Shows the service its folders in those of `deliver`, and nothing else in them.
+fn mount_folders(folders: Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    let text = "[Service]\n"
+    for f in folders {
+        for n in 1..=MAX_GOALS {
+            let mount = mounted(f, n)
+            let _ = run_system("install", ["-d", "-m", "0755", MOUNTS, std.path.parent(mount) ?? MOUNTS, mount.clone()])?
+            // With `-`, a folder that is gone does not stop the service.
+            text.push("BindPaths=-${own_folder(f, n)}:$mount\n")
+        }
+    }
+    let _ = run_system("install", ["-d", "-m", "0755", std.path.parent(FOLDERS_UNIT) ?? ""])?
+    std.sys.Fs.write_durable(FOLDERS_UNIT, std.bytes.of_str(text), .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "$FOLDERS_UNIT cannot be written" } }
+    let _ = run_system("systemctl", ["daemon-reload"])?
+    restart_service()?
+}
+
 /// Makes the folders for `deliver`, as root, before the server is told. Without a valid preview,
-/// nothing happens here, and the server says why.
+/// nothing happens here, and the server says why. When the server knows the folder already, this
+/// repairs it.
 fn prepare_delivery(socket: str, call: ToolCall) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refused } {
     let args = read_args<DeliverArgs>(call) catch { std.json.Bad { .. } => return }
     let (_, answer) = ask_tool(socket, ToolCall { tool: call.tool.clone(), args: call.args.clone() })
@@ -404,19 +427,7 @@ fn prepare_delivery(socket: str, call: ToolCall) needs { std.sys.Process, std.sy
             let folders: Vec<str> = []
             if before is .Some(b) { for f in b.folders { if f.folder != args.folder { folders.push(f.folder.clone()) } } }
             if !args.off { folders.push(args.folder.clone()) }
-            let text = "[Service]\n"
-            for f in folders {
-                for n in 1..=MAX_GOALS {
-                    let mount = mounted(f, n)
-                    let _ = run_system("install", ["-d", "-m", "0755", MOUNTS, std.path.parent(mount) ?? MOUNTS, mount.clone()])?
-                    // With `-`, a folder that is gone does not stop the service.
-                    text.push("BindPaths=-${own_folder(f, n)}:$mount\n")
-                }
-            }
-            let _ = run_system("install", ["-d", "-m", "0755", std.path.parent(FOLDERS_UNIT) ?? ""])?
-            std.sys.Fs.write_durable(FOLDERS_UNIT, std.bytes.of_str(text), .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "$FOLDERS_UNIT cannot be written" } }
-            let _ = run_system("systemctl", ["daemon-reload"])?
-            restart_service()?
+            mount_folders(folders)?
             wait_healthy(VERSION, before)?
         }
     } catch { Unfit { why } => fail stopped("DELIVERY_FAILED", why, "sudo sigillum deliver ${shell_word(args.folder)} --group ${args.group}") }

@@ -129,7 +129,7 @@ fn run_command(name: str, args: [str]) -> (u8, str) needs { std.sys.Process, std
         let call = command_call(name, options.rest)?
         if name == "restore" { call.args = std.sys.Fs.read_text(options.rest[0]) catch { std.sys.IoError { .. } | std.Malformed { .. } => return (2, failure("BACKUP_FAILED", "The file cannot be read", Step { action: "sudo sigillum restore FILE", needs: "owner" })) } }
         if name == "dns-key" { return run_dns_key(options) }
-        if name == "deliver" && call.confirm != "" { prepare_delivery(options.socket, call) catch { Refused { code, cause, until, next } => return (2, refused(Refused { code, cause, until, next })) } }
+        if name == "deliver" { prepare_delivery(options.socket, call) catch { Refused { code, cause, until, next } => return (2, refused(Refused { code, cause, until, next })) } }
         let (code, answer) = ask_tool(options.socket, call)
         if code != 0 { return (code, answer) }
         if name == "report" { return save_report(".", answer, options.json) }
