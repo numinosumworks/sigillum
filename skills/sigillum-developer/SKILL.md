@@ -51,10 +51,13 @@ A new error code also goes into `docs/errors.md`. After a change of a tool or co
 | Changed part | Test |
 |---|---|
 | Keys, the conversation with Let's Encrypt | `python3 tests/requests.py target/drive target/pebble 1000` |
-| DNS | `python3 tests/dns.py target/drive target/pebble` |
+| DNS | `python3 tests/dns.py target/drive target/pebble`. It takes more than ten minutes |
+| Both, by the second agent | `python3 tests/review_requests.py target/drive target/pebble` |
 | Storing, renewing, handing over | `python3 tests/renew.py target/sigillum target/pebble` |
 | Tools and permissions | `python3 tests/agent.py target/sigillum target/pebble` |
 | Installing and upgrading | `tools/make-test-releases.sh FOLDER`, and `python3 tests/install.py FOLDER target/pebble` on a machine with systemd |
+| Together with Nekyia | `python3 tests/nekyia.py SIGILLUM NEKYIA target/pebble`, as root on a throwaway machine with systemd |
+| The operator skill | [evals/fresh-agent.md](../../evals/fresh-agent.md), with an agent that knows nothing about Sigillum |
 
 GitHub runs them on x86-64 and arm64. The workflow files in `.github/workflows` show how each test is started.
 

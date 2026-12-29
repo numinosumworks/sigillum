@@ -11,11 +11,11 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 |---|---|---|
 | 0 | Set up | done |
 | 1 | Throwaway test, results in `docs/proof.md` | done. A second agent reviewed steps 0 and 1: no serious fault, 7 small ones, repaired |
-| 2 | The conversation with Let's Encrypt | built and tested, review is open |
-| 3 | DNS at Cloudflare | built. The test found a real fault on GitHub: records were forgotten when Cloudflare listed them with a wrong id. Repaired, review is open |
+| 2 | The conversation with Let's Encrypt | built, tested and reviewed: 2 serious and 4 small faults in steps 2 and 3, repaired. A new agent still checks the repair |
+| 3 | DNS at Cloudflare | built. The test found a real fault on GitHub: records were forgotten when Cloudflare listed them with a wrong id. Repaired. Reviewed together with step 2 |
 | 4 | Storing, handing over and renewing | built and tested on arm64, review is open |
 | 5 | Agent interface | built and tested on arm64, review is open |
-| 6 | Install, upgrade, rollback, uninstall | busy: 73 of 74 checks passed on Debian 13. The last one needed a test release that was missing, and has to run again |
+| 6 | Install, upgrade, rollback, uninstall | built. Every check passed in containers on Ubuntu 26.04 and Debian 13. GitHub found too much memory use on Ubuntu 26.04 with arm64, which is repaired. Review is open |
 | 7 | Skills, documents, Nekyia, the fresh agent and the full list | documents and skills are written, the test with Nekyia and the fresh agent passed. Open: review, and the full list on the last commit |
 
 ## Testing and when it is done
@@ -38,20 +38,20 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [x] | No key appears in an answer, the log, a report or the list of running programs | `python3 tests/agent.py target/sigillum target/pebble` | Container: passed. 90 answers, the logs, a report, and 34,476 looks at the running programs |
 | [x] | During an emergency stop, a certificate is still renewed | `python3 tests/renew.py target/sigillum target/pebble paused` | Container: passed, also after a restart |
 | [x] | Three weeks without internet cause a warning in time, and everything continues afterwards | `python3 tests/renew.py target/sigillum target/pebble without_internet` | Container: passed. A fault from day 60, a warning from day 76 of 90, and renewed by itself on day 81 |
-| [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py`, see `.github/workflows/install.yml` | not tested |
+| [x] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `python3 tests/install.py RELEASES target/pebble`, see `.github/workflows/install.yml` | Container: passed on Ubuntu 26.04 and Debian 13, 0 failed. GitHub, x86-64: passed on all four systems and on the machine itself |
 | [x] | A fresh agent gets a certificate into Nekyia and fixes three planted faults with only the operator skill | `tests/fresh.py`, see [the result](../../evals/fresh-agent.md) | Container: passed. All ten points, with 4 changes |
-| [x] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | Container: passed. 2.5 MB, and 6.1 MB of memory |
+| [x] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | Container: passed. 2.5 MB, and about 6 MB of memory, also on Ubuntu 26.04 after the repair |
 
 ## The agreement between the works (rule L8)
 
-The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work to follow it. It is not on `main` of `numinosumworks/.github` yet. It was read from pull request 7 there, commit 9f8e13a. **The owner should merge that pull request**, because this work follows it.
+The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work to follow it. It is on `main` of `numinosumworks/.github` since that day. This work followed commit 9f8e13a, which has the same text.
 
 | Part | What it is here | Test |
 |---|---|---|
 | Certificates in a folder of our own, for the group `nekyia-keys` | `deliver` makes `sigillum-NUMBER/` with `fullchain.pem` and `privkey.pem`, and touches nothing else in that folder | `tests/renew.py handing_over`: passed |
-| No agent can read a key | `deliver` refuses the group of the agents, and every group with a person or an agent in it, with `GROUP_NOT_SAFE` | `src/manage_tests.blood`: passed. `tests/install.py` tries it as an agent: not run yet |
+| No agent can read a key | `deliver` refuses the group of the agents, and every group with a person or an agent in it, with `GROUP_NOT_SAFE` | `src/manage_tests.blood`: passed. `tests/install.py` tries it as an agent: passed |
 | `restore` is for backups, `undo` for changes | Built that way from the start | `src/manage_tests.blood`: passed |
-| Places, modes, exit status and `--json` | Compared by reading, no difference found | `tests/install.py`: not run yet |
+| Places, modes, exit status and `--json` | Compared by reading, no difference found | `tests/install.py`: passed |
 | Nekyia uses a certificate from Sigillum without a restart | Tested with the real Nekyia, commit 689fb7a, both as services. 194 visits during a renewal, none failed. An agent in the groups of both programs cannot read the key | `tests/nekyia.py`: passed in a container on arm64, not on GitHub, see Blocked |
 
 ## Choices
@@ -63,6 +63,8 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 | A program that wants a pair that always fits opens the folder `current` once | Two names cannot change in one step on a disk. A reader that opens them one after the other can see a mismatch for a moment, and must check and read again |
 | A real certificate is never replaced by a test one | Devices would stop trusting a service that works |
 | The backup has no keys and no certificates | Every copy of a private key is one more place where it can leak. Sigillum gets new certificates after a restore |
+| The test case where Cloudflare always hides the record of Sigillum now expects a stop, not a certificate | The review found that Sigillum did not read its record back from Cloudflare, which the assignment asks for. With that repaired, this case cannot give a certificate. The checks that no record of the owner changes are the same as before |
+| The service turns off large memory pages in glibc | On arm64 with glibc 2.43 (Ubuntu 26.04) it used 85 MB in rest, of which 80 MB were such pages. Without them it uses 6 MB. **Nekyia is built in the same way and may have the same use there.** That was not measured |
 | `limit` with a number outside 1 to 100 is `WRONG_USE` for an agent too, not `APPROVAL_NEEDED` | Otherwise the owner would get a command that cannot work. Nothing changes in either case |
 
 ## Blocked
@@ -71,7 +73,6 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 
 ## Next
 
-1. Look at the GitHub runs `requests` and `server`.
-2. Run `tests/install.py` in containers with systemd, then on GitHub.
-3. Let a new agent review steps 2 and 3, then 4 and 5, then 6.
-4. The test with the real Nekyia, the fresh agent, `docs/first-certificate.md` and the README.
+1. Let a new agent review steps 4 and 5 and the repair of steps 2 and 3, then another one steps 6 and 7. Repair what they find.
+2. See every workflow green on the last commit.
+3. Write the final text of pull request 6.

@@ -78,7 +78,7 @@ def advice(world, work):
 
 def refused(world, work):
     code, text = drive(world, work / "refused", "blocked.example")
-    assert code == 1 and text.startswith("REQUEST_REFUSED: ") and "policy" in text.lower() or "blocked" in text.lower(), text
+    assert code == 1 and text.startswith("REQUEST_REFUSED: ") and ("policy" in text.lower() or "blocked" in text.lower()), text
     world.check_records()
     print("ok: a refusal shows the reason of the server:", text.strip())
 
@@ -101,8 +101,6 @@ def wrong_answers(world, work):
     tried, stopped, codes = 0, 0, set()
     for place, start in places.items():
         for name, make in faults.items():
-            if name == "server fault" and place == "nonce":
-                continue
             world.on_answer = lambda method, url, status, headers, body: make() if url.startswith(start) else (status, headers, body)
             # A new folder, because an account is only asked for once.
             data = work / f"wrong-{tried}"
@@ -124,6 +122,55 @@ def wrong_answers(world, work):
             tried += 1
     assert not any(u == "/x" for _, _, u in world.steps)
     print(f"ok: of {tried} wrong answers, {stopped} stopped the request with a code ({', '.join(sorted(codes))}). The others were in parts that Sigillum does not read. Every next request worked")
+
+
+def wrong_certificates(world, work):
+    """Certificates for the right key, made here. The first is good, so the others fail only for their one fault."""
+    ca = work / "ca"
+    ca.mkdir()
+    (ca / "config").write_text(f"""[ca]
+default_ca = own
+[own]
+new_certs_dir = {ca}
+database = {ca}/index
+rand_serial = yes
+default_md = sha256
+policy = any
+unique_subject = no
+copy_extensions = copy
+[any]
+commonName = optional
+[req]
+distinguished_name = req
+""")
+    day = lambda n: time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + n * 86400))
+    for what, names, begin, end, reason in [
+        ("good", ["*.home.example"], -1, 60, None),
+        ("another name", ["*.evil.example"], -1, 60, "other names"),
+        ("one name more", ["*.home.example", "evil.example"], -1, 60, "other names"),
+        ("expired", ["*.home.example"], -60, -1, "expired"),
+        ("not valid yet", ["*.home.example"], 1, 60, "not valid yet"),
+    ]:
+        data = work / f"certificate-{what.replace(' ', '-')}"
+
+        def answer(method, url, status, headers, body):
+            if not url.startswith("/certZ/"):
+                return status, headers, body
+            (ca / "index").write_text("")
+            (ca / "key").write_text(json.loads(next((data / "orders").iterdir()).read_text())["key"])
+            run("openssl", "req", "-new", "-config", ca / "config", "-key", ca / "key", "-subj", "/CN=x", "-addext", "subjectAltName=" + ",".join("DNS:" + n for n in names), "-out", ca / "request")
+            run("openssl", "ca", "-batch", "-selfsign", "-notext", "-config", ca / "config", "-keyfile", ca / "key", "-in", ca / "request", "-startdate", day(begin), "-enddate", day(end), "-out", ca / "made")
+            return 200, headers, (ca / "made").read_bytes()
+
+        world.on_answer = answer
+        code, text = drive(world, data, "*.home.example")
+        if reason is None:
+            assert code == 0, (what, text)
+        else:
+            assert code == 1 and text.startswith("CERTIFICATE_UNFIT") and reason in text, (what, text)
+            assert not (data / "fullchain.pem").exists(), what
+    world.on_answer = lambda method, url, status, headers, body: (status, headers, body)
+    print("ok: a certificate with other names, one name more or wrong dates is refused, and a good one made in the same way is taken")
 
 
 def wrong_clock(world, work):
@@ -155,6 +202,7 @@ with tempfile.TemporaryDirectory() as folder:
             advice(world, work)
             refused(world, work)
             wrong_clock(world, work)
+            wrong_certificates(world, work)
             limit(world, work)
         except BaseException:
             print((work / "pebble.log").read_text()[-3000:])

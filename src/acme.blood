@@ -62,7 +62,9 @@ priv fn say(mut a: Acme, url: str, payload: str) -> Reply needs { Web, std.sys.R
     let r = Reply { status: 0 }
     for _ in 0..20 {
         if a.nonce == "" {
-            a.nonce = ask_web(Ask { url: a.places.newNonce.clone() })?.nonce.clone()
+            let n = ask_web(Ask { url: a.places.newNonce.clone() })?
+            if n.status >= 500 || n.status == 429 { fail refusal(n) }
+            a.nonce = n.nonce.clone()
             if !is_b64url(a.nonce) { fail damaged("a number for messages") }
         }
         let who: str = if a.account == "" { "\"jwk\":${public_jwk(a.key)}" } else { "\"kid\":${std.json.encode(a.account)}" }
@@ -87,7 +89,8 @@ const ACCOUNT_GONE: str = "ACCOUNT_GONE"
 priv fn refusal(r: Reply) -> Trouble {
     let p = problem_of(r)
     let why: str = if p.detail == "" { "with status ${r.status}" } else { "with this reason: ${shown(p.detail)}" }
-    if p.kind.ends_with(":rateLimited") { return Trouble { code: "CERTIFICATE_LIMIT_REACHED", cause: "Let's Encrypt has had too many requests, and answered $why", wait: std.num.max(r.wait, 3600) } }
+    // With 503, the server is busy, and this account has not reached a limit.
+    if p.kind.ends_with(":rateLimited") && r.status != 503 { return Trouble { code: "CERTIFICATE_LIMIT_REACHED", cause: "Let's Encrypt has had too many requests, and answered $why", wait: std.num.max(r.wait, 3600) } }
     if p.kind.ends_with(":accountDoesNotExist") { return Trouble { code: ACCOUNT_GONE, cause: "Let's Encrypt does not know this account" } }
     if r.status >= 500 || r.status == 429 || r.status == 0 { return Trouble { code: SILENT, cause: "Let's Encrypt cannot help now, and answered $why", wait: r.wait } }
     Trouble { code: "REQUEST_REFUSED", cause: "Let's Encrypt refused this $why", wait: r.wait }

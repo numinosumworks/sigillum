@@ -76,13 +76,13 @@ def hostile(world, work):
         d.update(more)
         return json.dumps(d).encode()
 
-    def try_it(name, change, works):
+    def try_it(name, change, works, reason=""):
         nonlocal calls
         world.on_answer = lambda method, url, status, headers, body: change(method, url, status, headers, body) or (status, headers, body)
         begin = len(world.steps)
         code, text = finish(start(world, work / f"hostile-{len(calls)}"))
         world.on_answer = lambda method, url, status, headers, body: (status, headers, body)
-        assert (code == 0) == works, (name, text)
+        assert (code == 0) == works and text.startswith(reason), (name, text)
         if code:
             assert text.split(":")[0].replace("_", "").isupper() and text.count("\n") == 1, (name, text)
         assert all(r in world.records for r in world.owners), (name, "a record of the owner is gone")
@@ -97,7 +97,8 @@ def hostile(world, work):
 
     is_list = lambda method, url: method == "GET" and "/dns_records" in url
     try_it("every record has another id", lambda m, u, s, h, b: (s, h, show(b, result=[{**r, "id": "../../../../zones/" + zone} for r in json.loads(b)["result"]])) if is_list(m, u) else None, True)
-    try_it("other names and texts in the list", lambda m, u, s, h, b: (s, h, show(b, result=[{k: v for k, v in r.items() if k != "zone"} for r in world.owners])) if is_list(m, u) else None, True)
+    # Then Sigillum cannot read its own record back, and must not ask for the check. This takes ten minutes.
+    try_it("other names and texts in the list", lambda m, u, s, h, b: (s, h, show(b, result=[{k: v for k, v in r.items() if k != "zone"} for r in world.owners])) if is_list(m, u) else None, False, "DNS_RECORD_NOT_VISIBLE: ")
     try_it("a made record has the id of the owner's", lambda m, u, s, h, b: (s, h, show(b, result={**json.loads(b)["result"], "id": owner["id"], "name": owner["name"]})) if m == "POST" and "/dns_records" in u else None, True)
     try_it("a zone with another name", lambda m, u, s, h, b: (s, h, show(b, result=[{"id": zone, "name": "other.example"}])) if "/zones?" in u else None, False)
     try_it("a zone with a path as its id", lambda m, u, s, h, b: (s, h, show(b, result=[{"id": "../user", "name": "home.example"}])) if "/zones?" in u else None, False)

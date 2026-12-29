@@ -20,7 +20,7 @@ Every answer that is not `ok` has a fixed code, a plain cause and what to do nex
 | `DNS_KEY_MISSING` | The owner has not given a DNS key yet | The owner runs `sudo sigillum dns-key` |
 | `DNS_KEY_REFUSED` | Cloudflare does not accept the DNS key, or the key gives no access to the domain | The owner makes a new key at Cloudflare and runs `sudo sigillum dns-key` |
 | `DNS_REFUSED` | Cloudflare refused a change to the DNS. Its reason is in `cause` | Read the reason |
-| `DNS_RECORD_NOT_VISIBLE` | The record that proves the domain did not appear in the public DNS within ten minutes | The owner checks that Cloudflare answers the DNS of this domain |
+| `DNS_RECORD_NOT_VISIBLE` | The record that proves the domain did not appear at Cloudflare and in the public DNS within ten minutes | The owner checks that Cloudflare answers the DNS of this domain |
 | `DNS_RECORD_LEFT` | A record of Sigillum could not be removed yet | Look at `doctor`. It is tried every minute |
 | `DELIVERY_FAILED` | The files for a program cannot be written | The owner runs the command in `next` |
 | `GROUP_NOT_SAFE` | An agent or a person is in the group that can read private keys | The owner does what `next` says. Never use the group of the agents for keys |

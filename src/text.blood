@@ -1,12 +1,15 @@
 namespace sigillum
 
-/// Text from outside, safe to show: without control characters, and with at most 300 characters.
+/// Text from outside, safe to show: without control characters, without characters that are invisible or
+/// turn the reading direction around, and with at most 300 characters.
 /// It is data, and nothing is decided by it.
 fn shown(text: str) -> str {
     let out: str = ""
-    for c in text.chars() { if c >= ' ' && c != 127 && !(c >= 128 && c < 160) { std.text.push_char(mut out, c) } }
+    for c in text.chars() { if c >= ' ' && c != 127 && !(c >= 128 && c < 160) && !is_invisible(c) { std.text.push_char(mut out, c) } }
     shorten(out, 300)
 }
+
+priv fn is_invisible(c: u32) -> bool { c == 0x061C || (c >= 0x200B && c <= 0x200F) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF }
 
 // `shorten`, `quoted`, `shell_word` and `sha256_hex` are from Nekyia, src/hub.blood, src/expose.blood
 // and src/files.blood, commit 74db12c.

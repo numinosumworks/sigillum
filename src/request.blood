@@ -217,7 +217,7 @@ priv fn prove(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Order) n
 }
 
 priv fn prove_all(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Order) needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
-    let records: Vec<(str, str)> = []
+    let records: Vec<(str, str, str)> = []
     let questions: Vec<(str, str)> = []
     if order.authorizations.len() > wish.names.len() { fail damaged("an order") }
     for url in order.authorizations {
@@ -227,9 +227,9 @@ priv fn prove_all(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Orde
         let .Some(at) = wish.names.find_index({ n => base_name(n) == base_name(proof.identifier.value) }) else { fail damaged("a question about another name") }
         let .Some(q) = proof.challenges.find({ q => q.kind == "dns-01" }) else { fail Trouble { code: "REQUEST_REFUSED", cause: "Let's Encrypt does not take a proof through DNS for ${wish.names[at]}" } }
         if !is_b64url(q.token) || q.token.len() > 256 { fail damaged("a question for a proof") }
-        let record = (base_name(wish.names[at]), dns_proof(a.key, q.token))
-        publish(data, c, record.0, record.1)?
-        records.push(record)
+        let (host, value) = (base_name(wish.names[at]), dns_proof(a.key, q.token))
+        let zone = publish(data, c, host, value)?
+        records.push((host, value, zone))
         questions.push((url.clone(), q.url.clone()))
     }
     if records.is_empty() { return }
@@ -245,6 +245,8 @@ priv fn prove_all(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Orde
             if proof.status != "pending" && proof.status != "processing" {
                 let why: str = ""
                 for q in proof.challenges { if q.error is .Some(p) { why = " with this reason: ${shown(p.detail)}" } }
+                // This order can never become good again, so the next attempt begins a new one.
+                forget_order(data, wish.id)?
                 fail Trouble { code: "REQUEST_REFUSED", cause: "Let's Encrypt did not accept the proof for ${records[i].0}$why" }
             }
             if std.sys.Clock.now() >= end { fail Trouble { code: SILENT, cause: "Let's Encrypt did not check the proof in time" } }

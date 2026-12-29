@@ -1,0 +1,39 @@
+namespace sigillum
+
+const ZONE: str = "22222222222222222222222222222222"
+const PROOF: str = "the-proof"
+
+priv fn shown_at_cloudflare() -> Reply { Reply { status: 200, body: "{\"success\":true,\"result\":[{\"id\":\"33333333333333333333333333333333\",\"name\":\"_acme-challenge.home.example\",\"type\":\"TXT\",\"content\":\"\\\"$PROOF\\\"\"}]}" } }
+
+priv fn shown_publicly(kind: u64, text: str) -> str { "{\"Status\":0,\"Answer\":[{\"name\":\"_acme-challenge.home.example\",\"type\":$kind,\"data\":\"\\\"$text\\\"\"}]}" }
+
+/// Cloudflare and the public DNS both show the record.
+layer Visible: Web { fn send(ask: Ask) -> Reply fails { Trouble } { if ask.url.contains("dns_records") { shown_at_cloudflare() } else { Reply { status: 200, body: shown_publicly(16, PROOF) } } } }
+
+/// Only the public DNS shows it.
+layer NotAtCloudflare: Web { fn send(ask: Ask) -> Reply fails { Trouble } { if ask.url.contains("dns_records") { Reply { status: 200, body: "{\"success\":true,\"result\":[]}" } } else { Reply { status: 200, body: shown_publicly(16, PROOF) } } } }
+
+/// The public DNS shows another text.
+layer OtherText: Web { fn send(ask: Ask) -> Reply fails { Trouble } { if ask.url.contains("dns_records") { shown_at_cloudflare() } else { Reply { status: 200, body: shown_publicly(16, "x$PROOF") } } } }
+
+/// The public DNS shows the text in a record of another kind.
+layer OtherKind: Web { fn send(ask: Ask) -> Reply fails { Trouble } { if ask.url.contains("dns_records") { shown_at_cloudflare() } else { Reply { status: 200, body: shown_publicly(5, PROOF) } } } }
+
+/// The public DNS answers with something that is no answer.
+layer Nonsense: Web { fn send(ask: Ask) -> Reply fails { Trouble } { if ask.url.contains("dns_records") { shown_at_cloudflare() } else { Reply { status: 200, body: "<html>$PROOF</html>" } } } }
+
+priv fn waited() -> str needs { Web, std.sys.Clock } {
+    let c = Cloudflare { address: "https://cloudflare.example", public_dns: "https://dns.example", key: "x" }
+    try {
+        wait_until_visible(c, [("home.example", PROOF, ZONE)])?
+        "visible"
+    } catch { Trouble { code, .. } => code }
+}
+
+test "a record counts as visible only when Cloudflare and the public DNS both show it" {
+    provide { std.sys.Clock.Test, Visible } { assert waited() == "visible" }
+    provide { std.sys.Clock.Test, NotAtCloudflare } { assert waited() == "DNS_RECORD_NOT_VISIBLE" }
+    provide { std.sys.Clock.Test, OtherText } { assert waited() == "DNS_RECORD_NOT_VISIBLE" }
+    provide { std.sys.Clock.Test, OtherKind } { assert waited() == "DNS_RECORD_NOT_VISIBLE" }
+    provide { std.sys.Clock.Test, Nonsense } { assert waited() == "DNS_RECORD_NOT_VISIBLE" }
+}

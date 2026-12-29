@@ -2,7 +2,7 @@ name: requests
 
 on:
   pull_request:
-    paths: [src/**, "!src/*_tests.blood", tests/world.py, tests/requests.py, tests/dns.py, package.*, tools/get-pebble.sh, .github/workflows/requests.yml, .github/actions/blood/**]
+    paths: [src/**, "!src/*_tests.blood", tests/world.py, tests/requests.py, tests/dns.py, tests/review_requests.py, package.*, tools/get-pebble.sh, .github/workflows/requests.yml, .github/actions/blood/**]
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, arm64]
-        test: [requests.py, dns.py]
+        test: [requests.py, dns.py, review_requests.py]
         include:
           - {arch: x86_64, runner: ubuntu-24.04}
           - {arch: arm64, runner: ubuntu-24.04-arm}
