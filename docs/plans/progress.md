@@ -15,8 +15,8 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 3 | DNS at Cloudflare | built. The test found a real fault on GitHub: records were forgotten when Cloudflare listed them with a wrong id. Repaired. Reviewed together with step 2 |
 | 4 | Storing, handing over and renewing | built, tested and reviewed: 7 serious and 8 small faults in steps 4 and 5, repaired. [Decision 0006](../adr/0006-repair-damaged-files-during-the-emergency-stop.md) is proposed |
 | 5 | Agent interface | built, tested and reviewed together with step 4 |
-| 6 | Install, upgrade, rollback, uninstall | built. Every check passed in containers on Ubuntu 26.04 and Debian 13. GitHub found too much memory use on Ubuntu 26.04 with arm64, which is repaired. Review is open |
-| 7 | Skills, documents, Nekyia, the fresh agent and the full list | documents and skills are written, the test with Nekyia and the fresh agent passed. Open: review, and the full list on the last commit |
+| 6 | Install, upgrade, rollback, uninstall | built. Every check passed in containers on Ubuntu 26.04 and Debian 13. GitHub found too much memory use on Ubuntu 26.04 with arm64, which is repaired. Reviewed: 3 serious and 8 small faults, repaired |
+| 7 | Skills, documents, Nekyia, the fresh agent and the full list | documents and skills are written, the test with Nekyia and the fresh agent passed. Reviewed together with step 6. Open: the full list on the last commit |
 
 ## Testing and when it is done
 
@@ -67,6 +67,8 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 | The service turns off large memory pages in glibc | On arm64 with glibc 2.43 (Ubuntu 26.04) it used 85 MB in rest, of which 80 MB were such pages. Without them it uses 6 MB. **Nekyia is built in the same way and may have the same use there.** That was not measured |
 | An agent cannot add names to a real certificate while real ones are turned off | A test certificate in its place would break the apps, and a real one would list the new name publicly. The answer gives the owner `sudo sigillum live on`. The two tests of the reviewer for this expected one of the two, and now expect the refusal |
 | A damaged certificate is not replaced when nobody knows any more whether it was real, and real ones are off | It would need two damaged files at once. `status` says so |
+| `install` on a server where Sigillum is installed but does not run starts it, and replaces a program that is broken | Before, it said that there was nothing to change. The data stays, and nothing is removed when it fails |
+| A new version must keep running for 15 seconds after its first good answer | A version that ends later than that is kept, and `sudo sigillum rollback` helps. A longer wait would make every upgrade slower |
 | `limit` with a number outside 1 to 100 is `WRONG_USE` for an agent too, not `APPROVAL_NEEDED` | Otherwise the owner would get a command that cannot work. Nothing changes in either case |
 
 ## Blocked

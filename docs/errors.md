@@ -41,9 +41,10 @@ Every answer that is not `ok` has a fixed code, a plain cause and what to do nex
 | `NOTHING_TO_UNDO` | There is no request and no stop to take back | Nothing |
 | `REPORT_NOT_SAVED` | The report cannot be written into the current folder | Run it in a folder where you can write |
 | `BACKUP_FAILED` | The backup could not be made or put back | Look at `cause`. After a failed `restore`, everything is as before |
-| `INSTALL_FAILED` | Sigillum could not be installed, and what was begun was removed again | Look at `cause`, and at the log with the command in `next` |
+| `INSTALL_FAILED` | Sigillum could not be installed, and what was begun was removed again. One that was there before stays | Look at `cause`, and at the log with the command in `next` |
 | `NOT_INSTALLED` | Sigillum is not a service on this server | The owner installs it |
+| `CHANGE_RUNNING` | Another command installs, changes or removes Sigillum at this moment | Wait until it has ended, and run the command again |
 | `RELEASE_INVALID` | The file is not a release for this server, is older, or was changed | Download it again. Never install a file that this code refuses |
-| `UPGRADE_FAILED` | The new version was not healthy, and the version before runs again | Use `report`, and stay on the version that works |
+| `UPGRADE_FAILED` | The new version was not healthy, or could not be put in its place. `cause` says which version runs now | Use `report`, and stay on the version that works. When none runs, use `sudo sigillum rollback` |
 | `NO_VERSION_BEFORE` | There is no earlier version to go back to | Nothing. An upgrade keeps the version before it |
 | `UNINSTALL_FAILED` | A part could not be removed | Repair what `cause` says, and run the command again |

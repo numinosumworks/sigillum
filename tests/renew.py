@@ -81,6 +81,8 @@ def handing_over(world, s):
             return k if k not in keys else None
 
         keys.add(wait(new, 90))
+    # The last change is only a moment old.
+    wait(lambda: len(reader.pairs) == 13, 10)
     reader.stop()
     assert reader.wrong == 0 and reader.missing == 0 and len(reader.pairs) == 13, (reader.wrong, reader.missing, len(reader.pairs))
     print(f"ok: a program read the files {reader.reads} times during 12 changes. A pair that does not belong together: 0. Missing files: 0. A simple reader that opens the two names one after the other: {reader.two_steps}")

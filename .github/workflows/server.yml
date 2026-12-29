@@ -32,7 +32,8 @@ jobs:
           sudo install -m 0755 target/sigillum /usr/local/bin/sigillum-under-test
           # A small disk for the test that fills it.
           sudo mkdir /srv/small && sudo mount -t tmpfs -o size=150M,mode=1777 tmpfs /srv/small
-          [ "$TEST" != review_server.py ] || export TMPDIR=/srv/small
-          sudo --preserve-env=TMPDIR python3 -u "tests/$TEST" /usr/local/bin/sigillum-under-test "$PWD/target/pebble"
+          # Through `env`, because sudo itself loses TMPDIR.
+          [ "$TEST" != review_server.py ] || small=TMPDIR=/srv/small
+          sudo env ${small:-} python3 -u "tests/$TEST" /usr/local/bin/sigillum-under-test "$PWD/target/pebble"
         env:
           TEST: ${{ matrix.test }}

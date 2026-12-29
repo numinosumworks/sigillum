@@ -149,6 +149,8 @@ for what, data in (("a changed program", good[:-9] + bytes([good[-9] ^ 1]) + goo
     open(damaged, "wb").write(data)
     done = install(file=damaged)
     check(f"install.sh refuses {what}", done.returncode != 0 and "Sigillum was not installed" in done.stderr, done)
+done = install(file=os.path.join(RELEASES, "foreign.release"))
+check("install.sh refuses a good release for another processor", done.returncode != 0 and "for another processor" in done.stderr, done)
 done = run("sh", os.path.join(RELEASES, "install.sh"), "--file", os.path.join(RELEASES, "first.release"), user="agent")
 check("install.sh needs an administrator", done.returncode != 0 and "administrator" in done.stderr, done)
 after = machine()
@@ -230,9 +232,16 @@ with tempfile.TemporaryDirectory(dir="/opt") as folder:
         open(damaged, "wb").write(good.replace(b"version 0.1.0", b"version 0.4.0", 1))
         answer = confirmed("upgrade", "--file", damaged)
         check("a changed release is refused", answer.get("code") == "RELEASE_INVALID" and version() == "0.2.0", answer)
+        answer = upgrade("foreign")
+        check("a good release for another processor is refused", answer.get("code") == "RELEASE_INVALID" and "processor" in answer["cause"] and version() == "0.2.0", answer)
+        answer = upgrade("liar")
+        check("a program that says another version than its release is not used", answer.get("code") == "UPGRADE_FAILED" and "another version" in answer["cause"] and version() == "0.2.0", answer)
         for release, what in (("ends", "ends, and destroys what the owner chose"), ("silent", "never answers"), ("forgets", "forgets the certificates")):
             answer = upgrade(release)
             check(f"a version that {what} is taken back by itself", answer.get("code") == "UPGRADE_FAILED" and version() == "0.2.0" and certificate().get("state") == "valid" and sigillum("status")["allowed"] == ["*.home.example"] and key() == first, (answer, sigillum("status")))
+            if release == "ends":
+                check("an emergency stop that began during the upgrade stays on", sigillum("status").get("paused"), sigillum("status"))
+                confirmed("resume")
         # Cut off in the middle: the program is new, and nobody checked it.
         value = sigillum("upgrade", "--file", os.path.join(RELEASES, "silent.release"))["confirm"]
         busy = subprocess.Popen(["sigillum", "upgrade", "--file", os.path.join(RELEASES, "silent.release"), "--confirm", value], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

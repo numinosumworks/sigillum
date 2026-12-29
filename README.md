@@ -32,6 +32,10 @@ One person with a home server or a few machines, and an AI agent that looks afte
 
 An agent can never see a key, request another name or turn on real certificates. The [operator skill](skills/sigillum-operator/SKILL.md) has all the steps.
 
+## Install
+
+There is no release yet. Until then, [the first certificate](docs/first-certificate.md) says how to build Sigillum on the server and install it with `sudo target/sigillum install`. The first release will come with `install.sh`, which checks the signature before anything runs. It needs Debian 12 or 13, or Ubuntu 24.04 or 26.04.
+
 ## Limits
 
 - **For homelabs only.** It is not meant for production or for large companies.

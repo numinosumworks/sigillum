@@ -22,6 +22,8 @@ blood build sigillum.main --opt z -o target/sigillum
 sudo target/sigillum install
 ```
 
+A program that you build yourself accepts no release, so `sudo sigillum upgrade` refuses every file. To change to a newer version, run `sudo sigillum uninstall`, which keeps all certificates and keys, then build and install again. When certificates go to a folder, the installation finds that again by itself.
+
 ## 3. Get a test certificate
 
 Each command that shows a preview prints the command that confirms it. Run that one too.

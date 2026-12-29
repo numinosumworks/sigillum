@@ -1,0 +1,13 @@
+namespace sigillum
+
+test "a new version is not healthy when it does not know everything that the one before knew" {
+    let base = "{\"v\":1,\"ok\":true,\"version\":\"0.2.0\",\"running_seconds\":5,\"allowed\":[\"*.home.example\"],\"real_certificates\":true,\"has_dns_key\":true,\"folders\":[{\"folder\":\"/srv/x\",\"group\":\"x-keys\"}],\"certificates\":[CERTIFICATE],\"change_limit\":10,\"faults\":[]}"
+    let one = std.json.encode(RenewalReport { certificate: "a.home.example", names: ["a.home.example"], state: "valid", days_left: .Some(60), renews: "" })
+    let text = base.replace("CERTIFICATE", one)
+    let before = std.json.decode<StatusReport>(text)?
+    assert missing_in(.Some(before.clone()), "0.2.0", .Some(before.clone())).is_none()
+    assert missing_in(.None, "0.2.0", .Some(before.clone())).is_some() && missing_in(.Some(before.clone()), "0.3.0", .Some(before.clone())).is_some()
+    for worse in [text.replace("[\"*.home.example\"]", "[]"), text.replace("/srv/x", "/srv/y"), text.replace("\"real_certificates\":true", "\"real_certificates\":false"), text.replace("\"has_dns_key\":true", "\"has_dns_key\":false"), base.replace("CERTIFICATE", "")] {
+        assert worse != text && missing_in(.Some(std.json.decode<StatusReport>(worse)?), "0.2.0", .Some(before.clone())).is_some()
+    }
+}
