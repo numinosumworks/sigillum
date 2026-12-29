@@ -9,8 +9,8 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 
 | Step | What | State |
 |---|---|---|
-| 0 | Set up | busy |
-| 1 | Throwaway test, results in `docs/proof.md` | open |
+| 0 | Set up | done |
+| 1 | Throwaway test, results in `docs/proof.md` | busy: passed, review is open |
 | 2 | The conversation with Let's Encrypt | open |
 | 3 | DNS at Cloudflare | open |
 | 4 | Storing, handing over and renewing | open |
@@ -27,7 +27,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [ ] | A wildcard certificate from Pebble, accepted by `openssl` | | not tested |
 | [ ] | A wildcard certificate from Let's Encrypt's test server | open for the owner, see `docs/first-certificate.md` | open for the owner |
 | [ ] | A renewal at the advised moment, and one when there is no advice | | not tested |
-| [ ] | 1,000 keys, requests and signatures are accepted by `openssl` | | not tested |
+| [ ] | 1,000 keys, requests and signatures are accepted by `openssl` | `python3 proof/run.py target/proof target/pebble 1000` | passed with the throwaway test, not yet with Sigillum itself |
 | [ ] | Stopped by force at every step of a request, it ends with one valid certificate and no leftover DNS record | | not tested |
 | [ ] | A program that reads the files all the time never sees a key and a certificate that do not belong together | | not tested |
 | [ ] | Broken and hostile answers from Let's Encrypt and Cloudflare do not stop it or change another DNS record | | not tested |
@@ -43,6 +43,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 
 | Choice | Why |
 |---|---|
+| `.claude/settings.json` stays as it came with the assignment | An automated review found that its patterns for `git push` miss other spellings, such as `git push origin +main`. An agent should not change the rules that limit it, so **the owner should decide this**. Protecting `main` and tags on GitHub is stronger |
 | Work starts from the commit of pull request 5, which was not merged yet | The assignment existed only there. The owner named that file as the one to follow, in the message that started this work. Pull request 5 itself is untouched, and this branch contains its commit |
 
 ## Blocked
@@ -51,4 +52,4 @@ Nothing.
 
 ## Next
 
-Step 1, the throwaway test.
+Look at the GitHub runs of `proof`, let a second agent review step 1, then write the plan for step 2.

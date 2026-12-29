@@ -1,0 +1,48 @@
+namespace proof
+
+pub struct Asked { url: str, body: str = "", ca: str = "" }
+
+pub struct Answered { status: u64, nonce: str, location: str, body: str }
+
+pub struct WebFault { why: str }
+
+/// Whether a value can stand between quotes in the input of `curl`.
+priv fn is_safe(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < ' ' || b == '"' || b == '\\' || b == 127 { return false } }
+    true
+}
+
+const MOST: u64 = 1_048_576
+const WRITE_OUT: str = "%{stderr}%{http_code}\\n%header{replay-nonce}\\n%header{location}\\n"
+
+/// Sends one request through `curl`, which gets all of it through its input.
+pub fn ask(a: Asked, work: str) -> Answered needs { std.sys.Process, std.sys.Fs } fails { WebFault } {
+    if !is_safe(a.url) || !is_safe(a.ca) || !is_safe(work) { fail WebFault { why: "a value has a quote or a line break" } }
+    let config: str = "url = \"${a.url}\"\nproto = \"=https\"\ngloboff\nsilent\nconnect-timeout = 10\nmax-time = 30\nmax-filesize = $MOST\nwrite-out = \"$WRITE_OUT\"\n"
+    if a.ca != "" { config.push("cacert = \"${a.ca}\"\n") }
+    try {
+        if a.body != "" {
+            std.sys.write_text("$work/body", a.body)?
+            config.push("header = \"Content-Type: application/jose+json\"\ndata-binary = \"@$work/body\"\n")
+        }
+        let cmd = std.sys.command("/usr/bin/curl")
+        std.sys.arg(mut cmd, "-q")
+        std.sys.arg(mut cmd, "--config")
+        std.sys.arg(mut cmd, "-")
+        cmd.env = .Some([])
+        cmd.timeout_ns = 40_000_000_000
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        {
+            errdefer std.sys.IoChild.abort(move child)
+            child.write_all(std.bytes.of_str(config))?
+        }
+        let done = child.close()?
+        if !(done.status is .Code(0)) { fail WebFault { why: "curl ended with ${done.status}" } }
+        let lines = done.stderr.split("\n")
+        if lines.len() < 3 { fail WebFault { why: "curl said nothing" } }
+        Answered { status: std.num.parse_u64(lines[0]) ?? 0, nonce: lines[1].clone(), location: lines[2].clone(), body: done.stdout }
+    } catch {
+        std.sys.IoError { path, kind } => fail WebFault { why: "$path: $kind" },
+        WebFault { why } => fail WebFault { why },
+    }
+}

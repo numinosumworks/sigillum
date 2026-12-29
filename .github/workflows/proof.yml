@@ -1,0 +1,29 @@
+name: proof
+
+on:
+  pull_request:
+    paths: [proof/**, tools/get-pebble.sh, .github/workflows/proof.yml, .github/actions/blood/**]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: proof (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: tools/get-pebble.sh target/pebble
+      - run: cd proof && blood pkg fetch && blood test && blood build proof.main -o ../target/proof
+      - name: Get a certificate, and compare 1,000 keys, requests and signatures with openssl
+        run: python3 proof/run.py target/proof target/pebble 1000

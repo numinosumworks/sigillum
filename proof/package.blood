@@ -1,0 +1,10 @@
+Package {
+    name: "proof"
+    src: "src"
+    entry: "proof.main"
+    toolchain: "0.0.26"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}
