@@ -162,7 +162,7 @@ priv fn wait_until_visible(c: Cloudflare, records: Vec<(str, str)>) needs { Web,
     let last: str = ""
     while !left.is_empty() {
         // Not at once, because a DNS server also remembers that a name does not exist.
-        std.sys.Clock.sleep(std.time.seconds(pause))
+        wait_a_while(pause.to_u64())?
         pause = std.num.min(pause * 2, 30)
         let still: Vec<(str, str)> = []
         for r in left {

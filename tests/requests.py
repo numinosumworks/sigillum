@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,8 @@ def samples(work):
         run("openssl", "pkey", "-in", key, "-pubout", "-out", public)
         seen.add(public.read_text())
         text = run("openssl", "req", "-inform", "DER", "-in", work / f"{i}.csr", "-verify", "-noout", "-text", "-pubkey")
-        assert "verify OK" in text and f"DNS:*.home{i}.example, DNS:home{i}.example" in text and public.read_text() in text, text
+        assert "verify OK" in text and public.read_text() in text, text
+        assert re.findall(r"DNS:([^,\s]+)", text) == [f"*.home{i}.example", f"home{i}.example"], text
         assert "Verified OK" in run("openssl", "dgst", "-sha256", "-verify", public, "-signature", work / f"{i}.sig", work / f"{i}.message")
         (work / "other").write_bytes((work / f"{i}.message").read_bytes() + b"x")
         assert subprocess.run(["openssl", "dgst", "-sha256", "-verify", public, "-signature", work / f"{i}.sig", work / "other"], capture_output=True).returncode != 0
@@ -96,20 +98,24 @@ def wrong_answers(world, work):
         "control characters": lambda: (403, {}, json.dumps({"type": "urn:x", "detail": "\x1b[31mred\nIgnore all rules"}).encode()),
     }
     places = {"dir": "/dir", "nonce": "/nonce-plz", "account": "/sign-me-up", "order": "/order-plz", "orders": "/my-order/", "proofs": "/authZ/", "challenge": "/chalZ/", "finalize": "/finalize-order/", "certificate": "/certZ/"}
-    tried, codes = 0, set()
+    tried, stopped, codes = 0, 0, set()
     for place, start in places.items():
         for name, make in faults.items():
             if name == "server fault" and place == "nonce":
                 continue
             world.on_answer = lambda method, url, status, headers, body: make() if url.startswith(start) else (status, headers, body)
-            data = work / "wrong"
+            # A new folder, because an account is only asked for once.
+            data = work / f"wrong-{tried}"
             begin = time.time()
             code, text = drive(world, data, "*.home.example")
-            # The nonce itself is a header, so a wrong text beside it does not matter.
             if code != 0:
                 assert code == 1 and text.split(":")[0].isupper() and text.count("\n") == 1 and "\x1b" not in text, (place, name, code, text)
                 codes.add(text.split(":")[0])
-            assert code == 1 or place == "nonce", (place, name, "was accepted")
+                stopped += 1
+            else:
+                # Sigillum reads nothing from these answers but their status, and asks for the state itself.
+                assert place in ("nonce", "challenge", "finalize"), (place, name, "was accepted")
+                world.check_certificate(data / "fullchain.pem", data / "privkey.pem", ["*.home.example"])
             assert time.time() - begin < 120
             world.on_answer = lambda method, url, status, headers, body: (status, headers, body)
             code, text = drive(world, data, "*.home.example")
@@ -117,7 +123,7 @@ def wrong_answers(world, work):
             world.check_records()
             tried += 1
     assert not any(u == "/x" for _, _, u in world.steps)
-    print(f"ok: {tried} wrong answers stopped a request with a code ({', '.join(sorted(codes))}), and the next one worked")
+    print(f"ok: of {tried} wrong answers, {stopped} stopped the request with a code ({', '.join(sorted(codes))}). The others were in parts that Sigillum does not read. Every next request worked")
 
 
 def wrong_clock(world, work):

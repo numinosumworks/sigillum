@@ -100,7 +100,7 @@ class World:
 
     def admin(self, method, path, body=None):
         c = http.client.HTTPSConnection("127.0.0.1", self.ports["admin"], context=ssl._create_unverified_context(), timeout=10)
-        c.request(method, path, body)
+        c.request(method, path, body, {"User-Agent": "test"})
         r = c.getresponse()
         text = r.read()
         assert r.status == 200, (path, r.status, text)

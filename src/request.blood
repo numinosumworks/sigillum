@@ -41,7 +41,9 @@ const ATTEMPT_SECONDS: u64 = 600
 
 priv fn order_file(data: str, id: str) -> str { "$data/orders/$id.json" }
 
-priv fn counted_file(data: str) -> str { "$data/counted.json" }
+fn read_counted(data: str) -> Vec<Counted> needs { std.sys.Fs } fails { Trouble } { (load<CountedList>(counted_file(data))? ?? CountedList {}).requests.clone() }
+
+fn counted_file(data: str) -> str { "$data/counted.json" }
 
 priv fn account_file(data: str, directory: str) -> str { "$data/accounts/${sha256_hex(std.bytes.of_str(directory))[..16]}.json" }
 
@@ -77,7 +79,7 @@ priv fn new_key_pem() -> str needs { std.sys.Random } fails { Trouble } { try { 
 /// When another real certificate for these names may be asked for, or 0 when that is now.
 fn next_real(data: str, names: Vec<str>, order: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let now = seconds_now()
-    let all = (load<CountedList>(counted_file(data))? ?? CountedList {}).requests.clone()
+    let all = read_counted(data)?
     // One from the future counts too, because the clock can have been wrong.
     let recent = all.filter { c => c.order != order && c.names == sorted(names) && c.time > now - WEEK }
     if recent.len() < REAL_A_WEEK { return 0 }
@@ -98,14 +100,14 @@ fn time_text(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp {
 priv fn count_order(data: str, wish: Wish, order: str) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
     if !wish.real { return }
     let now = seconds_now()
-    let all = (load<CountedList>(counted_file(data))? ?? CountedList {}).requests.filter { c => c.time > now - WEEK }
+    let all = read_counted(data)?.filter { c => c.time > now - WEEK }
     if all.any({ c => c.order == order }) { return }
     all.push(Counted { order: order.clone(), names: sorted(wish.names), time: now })
     save(counted_file(data), CountedList { requests: all })?
 }
 
 priv fn uncount_order(data: str, order: str) needs { std.sys.Fs } fails { Trouble } {
-    let all = (load<CountedList>(counted_file(data))? ?? CountedList {}).requests.clone()
+    let all = read_counted(data)?
     let left = all.filter { c => c.order != order }
     if left.len() < all.len() { save(counted_file(data), CountedList { requests: left })? }
 }
@@ -177,7 +179,7 @@ priv fn get_once(data: str, c: Cloudflare, wish: Wish) -> Issued needs { Web, st
             }
         }
         if std.sys.Clock.now() >= end { fail Trouble { code: SILENT, cause: "Let's Encrypt did not finish the request in time" } }
-        std.sys.Clock.sleep(std.time.seconds(std.num.clamp(wait, 1, 30).to_i64()))
+        wait_a_while(std.num.clamp(wait, 1, 30))?
     }
 }
 
@@ -246,7 +248,7 @@ priv fn prove_all(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Orde
                 fail Trouble { code: "REQUEST_REFUSED", cause: "Let's Encrypt did not accept the proof for ${records[i].0}$why" }
             }
             if std.sys.Clock.now() >= end { fail Trouble { code: SILENT, cause: "Let's Encrypt did not check the proof in time" } }
-            std.sys.Clock.sleep(std.time.seconds(std.num.clamp(wait, 1, 30).to_i64()))
+            wait_a_while(std.num.clamp(wait, 1, 30))?
         }
     }
 }
