@@ -119,10 +119,11 @@ fn known_faults(data: str) -> Vec<FaultReport> needs { Log, std.sys.Fs, std.sys.
             }
             match try read_stored(data, g.id) {
                 .Ok(s) => if s.not_after - now < WARN_SECONDS && s.not_after - now < (s.not_after - s.got) / 3 { faults.push(fault_of("EXPIRES_SOON", g.id, if s.not_after <= now { "The certificate ended at ${time_text(s.not_after)}" } else { "The certificate ends at ${time_text(s.not_after)}, and is not renewed yet" }, 0)) },
-                .Err(.Damaged) => faults.push(fault_of("DATA_UNREADABLE", g.id, "The stored certificate is damaged. Sigillum gets a new one by itself", 0)),
+                .Err(.Damaged) => if !settings.live && course.is_real.is_none() { faults.push(FaultReport { code: "DATA_UNREADABLE", about: g.id.clone(), cause: "The stored certificate is damaged, and it is not known whether it was a real one, so Sigillum does not replace it", next: owner("sudo sigillum live on") }) } else { faults.push(fault_of("DATA_UNREADABLE", g.id, "The stored certificate is damaged. Sigillum gets a new one by itself", 0)) },
                 .Err(.Missing) => {}
             }
         }
+        for g in read_goals(data)? { if g.renew && waits_for_live(g.names, try read_stored(data, g.id), settings.live) { faults.push(FaultReport { code: "APPROVAL_NEEDED", about: g.id.clone(), cause: "New names were requested for a real certificate, and real ones are turned off, so it keeps its old names", next: owner("sudo sigillum live on") }) } }
         for d in read_delivered(data) {
             if d.fault == "" || !settings.folders.any({ f => f.folder == d.folder }) { continue }
             let path = d.path.clone()
@@ -132,6 +133,8 @@ fn known_faults(data: str) -> Vec<FaultReport> needs { Log, std.sys.Fs, std.sys.
         for r in read_revocations(data)? { if !r.told { faults.push(fault_of(SILENT, r.id, "Let's Encrypt does not know yet that a certificate is invalid. Sigillum tells it again every minute", 0)) } }
         if made_records(data)?.any({ m => m.time < now - 3600 }) { faults.push(FaultReport { code: "DNS_RECORD_LEFT", about: "DNS", cause: "A record of Sigillum in the DNS could not be removed yet", next: [Step { action: "doctor", needs: "read" }] }) }
     } catch { Trouble { code, cause, .. } => faults.push(fault_of(code, "data folder", cause, 0)) }
+    let trouble = Log.trouble()
+    if trouble != "" && !faults.any({ f => f.cause == trouble }) { faults.push(fault_of("DATA_UNREADABLE", "data folder", "$trouble. Nothing can be renewed until this is solved", 0)) }
     if Log.stopped() is .Some(file) { faults.push(fault_of("LOG_NOT_WRITTEN", file, "$file cannot be written", 0)) }
     if read_change_limit(data).is_none() { faults.push(FaultReport { code: "DATA_UNREADABLE", about: CHANGE_LIMIT_FILE, cause: "The change limit cannot be read, so it is $CHANGES_AN_HOUR", next: owner("sudo sigillum limit NUMBER") }) }
     faults

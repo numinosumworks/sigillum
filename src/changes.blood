@@ -32,8 +32,8 @@ fn log_change(move c: Change) -> bool needs { Log, std.sys.Clock } {
 /// The newer of the two files is moved to the place of the older one at this size.
 const MAX_EVENTS: u64 = 5_000_000
 
-/// The files that could not be written the last time.
-struct LogState { failed: Set<str> }
+/// The files that could not be written the last time, and why the data folder cannot be used.
+struct LogState { failed: Set<str>, trouble: str = "" }
 
 /// Writes events to standard error and `<root>/events.log`, and changes to `<root>/changes.log`.
 /// Only whoever holds the lock of the data folder may use it.
@@ -54,6 +54,10 @@ pub layer Log.Files(root: str): Log needs { std.sys.Stdio, std.sys.Fs } {
     fn stopped() -> Option<str> {
         Shared.with_mutex<LogState, Option<str>>(state) { mut s => if s.failed.is_empty() { .None } else { .Some(s.failed.items_view()[0].clone()) } }
     }
+
+    fn note_trouble(cause: str) { Shared.with_mutex<LogState, ()>(state) { mut s => s.trouble = cause.clone() } }
+
+    fn trouble() -> str { Shared.with_mutex<LogState, str>(state) { mut s => s.trouble.clone() } }
 }
 
 fn new_log_state() -> Shared<Mutex<LogState>> { Shared.new_mutex<LogState>(LogState { failed: Set.new() }) }

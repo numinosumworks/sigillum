@@ -14,7 +14,7 @@
 21 delivery to a group with people  22 real never becomes test
 23 a backup without keys, and a changed backup
 
-Use, as root in a container or on a test machine, with /tmp on a small disk of its own for `full_disk`:
+Use, as root in a container or on a test machine, with /tmp or TMPDIR on a small disk of its own for `full_disk`:
 python3 tests/review_server.py PROGRAM PEBBLE_FOLDER [TEST...]
 
 Every test runs, also after one that failed. The numbers above the tests are those of this list.
@@ -462,10 +462,13 @@ def preview_of_real(world, s):
     get(s)
     s.do("live", "off")
     words = ["request", NAME, "secret.home.example"]
-    preview = s.ask(*words, agent=True)
-    s.do(*words, agent=True)
-    c = wait(lambda: (lambda c: c if len(c["names"]) == 2 and ready(s) else None)(s.certificate(NAME)), 90)
-    assert not c["is_real"] or not any("a test certificate" in x for x in preview["effects"]["lines"]), f"real certificates are off, the preview says {preview['effects']['lines'][0]!r}, and a real one came"
+    # The author chose to refuse it: a test certificate would break the apps, and a real one lists the name.
+    n = orders(world)
+    refused = s.ask(*words, agent=True)
+    assert refused["code"] == "APPROVAL_NEEDED" and refused["next"][0]["action"] == "sudo sigillum live on", refused
+    time.sleep(5)
+    c = s.certificate(NAME)
+    assert orders(world) == n and c["is_real"] and c["names"] == [NAME], c
 
 
 # Broken and hostile answers

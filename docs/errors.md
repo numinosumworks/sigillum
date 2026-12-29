@@ -12,6 +12,7 @@ Every answer that is not `ok` has a fixed code, a plain cause and what to do nex
 | `CERTIFICATE_UNFIT` | Let's Encrypt sent a certificate that is damaged or does not fit the names or the key, so it was not used | Nothing, it is tried again. If it repeats, use `report` |
 | `EXPIRES_SOON` | A certificate ends within two weeks and is not renewed yet | Look at `explain`, and repair the other faults first |
 | `REQUEST_REFUSED` | Let's Encrypt refused something. Its reason is in `cause` | Read the reason. It is tried again by itself |
+| `REVOKED_BEFORE` | Let's Encrypt says that a certificate was declared invalid before | Nothing. That is what was wanted |
 | `ACCOUNT_GONE` | Let's Encrypt does not know the account any more | Nothing. Sigillum makes a new one |
 | `SERVICE_SILENT` | Let's Encrypt, Cloudflare or its public DNS gave no answer, or is busy | Check the internet connection. It is tried again by itself |
 | `ANSWER_DAMAGED` | A service sent an answer that cannot be right, so it was not used | Nothing, it is tried again. If it repeats, use `report` |

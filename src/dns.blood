@@ -117,10 +117,9 @@ priv fn publish(data: str, c: Cloudflare, host: str, value: str) -> str needs { 
     let before = made.find_index { m => m.name == name && m.value == value }
     let zone = find_zone(c, host)?
     if !find_records(c, zone, name, value)?.is_empty() { return zone }
-    if before.is_none() {
-        made.push(MadeRecord { zone: zone.clone(), name: name.clone(), value: value.clone(), time: std.sys.Clock.wall().ns / 1_000_000_000 })
-        save_made(data, made)?
-    }
+    // One that is made again is new: that it was gone before says nothing.
+    if before is .Some(i) { made[i].gone = 0 } else { made.push(MadeRecord { zone: zone.clone(), name: name.clone(), value: value.clone(), time: std.sys.Clock.wall().ns / 1_000_000_000 }) }
+    save_made(data, made)?
     let _ = ask_cloudflare(c, "POST", "/zones/$zone/dns_records", "{\"type\":\"TXT\",\"name\":\"$name\",\"content\":\"\\\"$value\\\"\",\"ttl\":60,\"comment\":\"Made by Sigillum. It removes this record itself\"}")?
     zone
 }

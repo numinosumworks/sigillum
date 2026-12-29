@@ -25,6 +25,8 @@ fn settings_of(data: str) -> Settings needs { std.sys.Fs } fails { Refused } { r
 
 fn goals_of(data: str) -> Vec<Goal> needs { std.sys.Fs } fails { Refused } { read_goals(data) catch { Trouble { code, cause, .. } => fail no_data(Trouble { code, cause }) } }
 
+priv fn last_of(data: str) -> u64 needs { std.sys.Fs } fails { Refused } { last_number(data) catch { Trouble { code, cause, .. } => fail no_data(Trouble { code, cause }) } }
+
 priv fn past_of(data: str) -> Vec<Past> needs { std.sys.Fs } fails { Refused } { (load<PastList>(past_file(data)) catch { Trouble { code, cause, .. } => fail no_data(Trouble { code, cause }) } ?? PastList {}).changes.clone() }
 
 fn basis_of(s: Settings, goals: Vec<Goal>) -> str { "${std.json.encode(s)}${std.json.encode(goals)}" }
@@ -34,7 +36,9 @@ priv fn goal_writes(data: str, action: str, target: str, before: Vec<Goal>, afte
     let past = past_of(data)?
     past.push(Past { action: action.clone(), target: target.clone(), time: time_text(seconds_now()), before: before.clone() })
     if past.len() > MAX_PAST { past = past.slice(past.len() - MAX_PAST, past.len()) }
-    [FileWrite { path: past_file(data), text: .Some(std.json.encode(PastList { changes: past })) }, FileWrite { path: goals_file(data), text: .Some(std.json.encode(Goals { goals: after.clone() })) }]
+    let last = last_of(data)?
+    for g in after { if !before.any({ b => b.id == g.id }) { last = g.number } }
+    [FileWrite { path: past_file(data), text: .Some(std.json.encode(PastList { changes: past })) }, FileWrite { path: goals_file(data), text: .Some(std.json.encode(Goals { goals: after.clone(), last })) }]
 }
 
 fn name_refused(name: str) -> Refused {
@@ -59,29 +63,34 @@ fn plan_request(data: str, wanted: Vec<str>) -> Plan needs { std.sys.Fs, std.sys
     let target = listed(names)
     let lines: Vec<str> = []
     let removed: Vec<FileWrite> = []
+    // A real one never becomes a test certificate, so a new name in it is listed publicly.
+    let found = try read_stored(data, id)
+    let was_real = if found is .Ok(s) { s.real } else { read_course(data, id).is_real == .Some(true) }
+    let is_real = settings.live || was_real
+    if same.is_none() && !settings.live && was_real && (found.is_err() || waits_for_live(names, found, false)) { fail Refused { code: "APPROVAL_NEEDED", cause: "The certificate $id is a real one, and new names in it are listed publicly. The owner has turned real certificates off", next: [Step { action: "sudo sigillum live on", needs: "owner" }] } }
     if same is .Some(i) {
         if goals[i].renew { return Plan { effects: Effects { action: "request", target, lines: [] }, writes: [] } }
         after[i].renew = true
         lines.push("The certificate ${goals[i].id} is renewed again")
     } else {
-        lines.push("Sigillum gets a ${if settings.live { "real" } else { "test" }} certificate for $target, and renews it from then on")
+        lines.push("Sigillum gets a ${if is_real { "real" } else { "test" }} certificate for $target, and renews it from then on")
         let new = Goal { id: id.clone(), names: names.clone() }
         if old is .Some(i) {
             lines.push("It takes the place of the certificate $id, which was requested for ${listed(goals[i].names)}")
             new.number = goals[i].number
             after[i] = new.clone()
         } else {
-            let .Some(free) = free_number(data, goals, id) else { fail Refused { code: "WRONG_USE", cause: "There can be at most $MAX_GOALS certificates. The place of one that was stopped is free when it has expired", next: [Step { action: "certificates", needs: "read" }] } }
+            let .Some(free) = free_number(data, goals, id, last_of(data)?) else { fail Refused { code: "WRONG_USE", cause: "There can be at most $MAX_GOALS certificates. The place of one that was stopped is free when it has expired", next: [Step { action: "certificates", needs: "read" }] } }
             new.number = free
             // Whatever had this number before has expired, and nobody renews it.
             for g in goals { if g.number == free { after.retain { o => o.id != g.id } } }
-            for other in stored_ids(data) { if other != id && (try read_stored(data, other)) is .Ok(o) && o.number == free { removed.push(FileWrite { path: stored_file(data, other), text: .None }) } }
+            for other in stored_ids(data) { if other != id && (try read_stored(data, other)) is .Ok(o) && o.number == free { for path in [stored_file(data, other), course_file(data, other)] { removed.push(FileWrite { path: path.clone(), text: .None }) } } }
             after.push(new.clone())
         }
         for d in settings.folders { lines.push("The files come in ${own_folder(d.folder, new.number)}, readable for the group ${d.group}") }
     }
     let warnings: Vec<str> = []
-    if !settings.live { warnings.push("A test certificate is not trusted by any device. Only the owner can turn on real ones, with sudo sigillum live on") }
+    if !is_real { warnings.push("A test certificate is not trusted by any device. Only the owner can turn on real ones, with sudo sigillum live on") }
     if settings.key_time == 0 { warnings.push("There is no DNS key yet, so this waits for the owner, who gives it with sudo sigillum dns-key") }
     if settings.folders.is_empty() { warnings.push("No program gets it yet. The owner says where it goes, with sudo sigillum deliver FOLDER --group GROUP") }
     if same.is_none() && old is .Some(i) && goals[i].names.any({ n => !names.any({ m => covers(m, n) }) }) { warnings.push("The new one has not every name of the one before. A program that still needs such a name can refuse it, as Nekyia does") }
@@ -91,9 +100,9 @@ fn plan_request(data: str, wanted: Vec<str>) -> Plan needs { std.sys.Fs, std.sys
     Plan { effects: Effects { action: "request", target: target.clone(), lines }, writes, basis: basis_of(settings, goals), warnings }
 }
 
-/// The number for a new certificate: the one it had before, or the first that nothing uses. One that
-/// was stopped and has expired counts as unused.
-priv fn free_number(data: str, goals: Vec<Goal>, id: str) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+/// The number for a new certificate: the one it had before, or the first after `last` that nothing uses.
+/// One that was stopped and has expired counts as unused.
+priv fn free_number(data: str, goals: Vec<Goal>, id: str, last: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
     let used: Vec<u64> = []
     let now = seconds_now()
     for other in stored_ids(data) {
@@ -102,7 +111,10 @@ priv fn free_number(data: str, goals: Vec<Goal>, id: str) -> Option<u64> needs {
         if s.not_after > now || goals.any({ g => g.id == other && g.renew }) { used.push(s.number) }
     }
     for g in goals { if g.renew || (try read_stored(data, g.id)).is_err() { used.push(g.number) } }
-    for n in 1..=MAX_GOALS { if !used.contains(n) { return .Some(n) } }
+    for i in 0..MAX_GOALS {
+        let n = (last + i) % MAX_GOALS + 1
+        if !used.contains(n) { return .Some(n) }
+    }
     .None
 }
 
@@ -146,7 +158,7 @@ fn plan_undo(data: str) -> Plan needs { std.sys.Fs } fails { Refused } {
     let left = past.slice(0, past.len() - 1)
     Plan {
         effects: Effects { action: "undo", target: last.target.clone(), lines },
-        writes: [FileWrite { path: past_file(data), text: .Some(std.json.encode(PastList { changes: left })) }, FileWrite { path: goals_file(data), text: .Some(std.json.encode(Goals { goals: last.before.clone() })) }],
+        writes: [FileWrite { path: past_file(data), text: .Some(std.json.encode(PastList { changes: left })) }, FileWrite { path: goals_file(data), text: .Some(std.json.encode(Goals { goals: last.before.clone(), last: last_of(data)? })) }],
         basis: "${basis_of(settings, goals)}${past.len()}",
     }
 }
@@ -215,13 +227,16 @@ fn plan_deliver(data: str, args: DeliverArgs) -> Plan needs { std.sys.Fs } fails
     let groups = std.sys.Fs.read_text("/etc/group") ?? ""
     if !has_group(groups, args.group) { fail Refused { code: "DELIVERY_FAILED", cause: "There is no group ${args.group} on this server", next: [Step { action: "check the name of the group in /etc/group", needs: "owner" }] } }
     // An agent must never be able to read a key (rules S7 and L8).
-    if args.group == "sigillum" || has_group(groups, "${args.group}-keys") { fail Refused { code: "GROUP_NOT_SAFE", cause: "Agents are in the group ${args.group}, and must not read a private key", next: [Step { action: "sudo sigillum deliver ${args.folder} --group ${args.group}-keys", needs: "owner" }] } }
+    check_group(groups, args.folder, args.group)?
     if person_in_group(args.group) is .Some(user) { fail Refused { code: "GROUP_NOT_SAFE", cause: "The user $user is in the group ${args.group}. Only a service may be in a group that can read private keys", next: [Step { action: "take $user out of the group ${args.group}, or make a group ending in -keys for the program", needs: "owner" }] } }
     for d in after.folders { if d.folder.starts_with("${args.folder}/") || args.folder.starts_with("${d.folder}/") { fail Refused { code: "WRONG_USE", cause: "${d.folder} gets certificates already, and one folder cannot be inside the other", next: [Step { action: "certificates", needs: "read" }] } } }
     after.folders.push(Delivery { folder: args.folder.clone(), group: args.group.clone() })
     if before.folders.len() == after.folders.len() && before.folders.any({ d => d.folder == args.folder && d.group == args.group }) { after = before.clone() }
     settings_plan(data, "deliver", args.folder, before, after, ["Every certificate and its private key come in a folder of its own, ${args.folder}/sigillum-NUMBER", "Everyone in the group ${args.group} can read them, and nobody else", "Other files in ${args.folder} stay, and Sigillum cannot change them"])?
 }
+
+/// Refuses a group that agents are in by its purpose.
+priv fn check_group(groups: str, folder: str, group: str) fails { Refused } { if group == "sigillum" || has_group(groups, "$group-keys") { fail Refused { code: "GROUP_NOT_SAFE", cause: "Agents are in the group $group, and must not read a private key", next: [Step { action: "sudo sigillum deliver $folder --group $group-keys", needs: "owner" }] } } }
 
 /// Reads lines such as `nekyia:x:990:`.
 fn has_group(groups: str, name: str) -> bool { groups.split("\n").any { line => line.starts_with("$name:") } }
@@ -311,6 +326,7 @@ fn plan_restore(data: str, b: Backup) -> Plan needs { std.sys.Fs, std.sys.Clock 
     if b.v != 1 || version_parts(b.version).is_none() || is_older(VERSION, b.version) { fail bad_backup("The backup is from a newer version, or from another program") }
     if b.goals.len() > MAX_GOALS || !b.settings.allowed.all({ a => is_name(a) }) || !b.settings.folders.all({ f => is_folder(f.folder) && is_group(f.group) }) { fail bad_backup("The backup is damaged") }
     for g in b.goals { if g.names.is_empty() || g.names.len() > MAX_NAMES || !g.names.all({ n => is_name(n) }) || g.id != folder_of(g.names[0]) || b.goals.filter({ o => o.id == g.id }).len() != 1 { fail bad_backup("The backup is damaged") } }
+    for f in b.settings.folders { check_group(std.sys.Fs.read_text("/etc/group") ?? "", f.folder, f.group)? }
     for f in b.settings.folders { if person_in_group(f.group) is .Some(user) { fail Refused { code: "GROUP_NOT_SAFE", cause: "The user $user is in the group ${f.group}, which can read private keys after this", next: [Step { action: "take $user out of the group ${f.group}", needs: "owner" }] } } }
     let before = settings_of(data)?
     let goals = goals_of(data)?
@@ -318,7 +334,8 @@ fn plan_restore(data: str, b: Backup) -> Plan needs { std.sys.Fs, std.sys.Clock 
     let numbered: Vec<Goal> = []
     for g in b.goals {
         let new = g.clone()
-        new.number = free_number(data, numbered, g.id) ?? MAX_GOALS
+        // One that is here keeps its number, because programs read its folder.
+        new.number = if goals.find({ o => o.id == g.id }) is .Some(o) && !numbered.any({ n => n.number == o.number }) { o.number } else { free_number(data, numbered, g.id, last_of(data)?) ?? MAX_GOALS }
         numbered.push(new)
     }
     // Requests that were counted here still count.
@@ -333,7 +350,7 @@ fn plan_restore(data: str, b: Backup) -> Plan needs { std.sys.Fs, std.sys.Clock 
         for g in numbered { lines.push("The certificate ${g.id} is ${if g.renew { "requested and renewed" } else { "not renewed" }}, for ${listed(g.names)}") }
         lines.push("Certificates and keys that are here now stay, and also the DNS key")
     }
-    let writes: Vec<FileWrite> = [FileWrite { path: settings_file(data), text: .Some(std.json.encode(after)) }, FileWrite { path: goals_file(data), text: .Some(std.json.encode(Goals { goals: numbered })) }, FileWrite { path: counted_file(data), text: .Some(std.json.encode(CountedList { requests: counted })) }, FileWrite { path: past_file(data), text: .None }]
+    let writes: Vec<FileWrite> = [FileWrite { path: settings_file(data), text: .Some(std.json.encode(after)) }, FileWrite { path: goals_file(data), text: .Some(std.json.encode(Goals { goals: numbered, last: last_of(data)? })) }, FileWrite { path: counted_file(data), text: .Some(std.json.encode(CountedList { requests: counted })) }, FileWrite { path: past_file(data), text: .None }]
     let warnings: Vec<str> = []
     if !after.folders.is_empty() { warnings.push("On another server, run sudo sigillum deliver for each folder again, so that it exists") }
     if after.key_time == 0 { warnings.push("There is no DNS key here. The owner gives it with sudo sigillum dns-key") }

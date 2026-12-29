@@ -10,6 +10,10 @@ pub shareable service Log {
     }
     /// The file that could not be written the last time, if there is one.
     fn stopped() -> Option<str> { .None }
+    /// Remembers why the data folder cannot be used, or that it can when `cause` is empty. It is not
+    /// written, because the disk can be full.
+    fn note_trouble(_cause: str) {}
+    fn trouble() -> str { "" }
 }
 
 pub layer Log.Output: Log needs { std.sys.Stdio } {

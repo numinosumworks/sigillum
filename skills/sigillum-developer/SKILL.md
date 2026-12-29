@@ -55,6 +55,7 @@ A new error code also goes into `docs/errors.md`. After a change of a tool or co
 | Both, by the second agent | `python3 tests/review_requests.py target/drive target/pebble` |
 | Storing, renewing, handing over | `python3 tests/renew.py target/sigillum target/pebble` |
 | Tools and permissions | `python3 tests/agent.py target/sigillum target/pebble` |
+| Both, by the second agent | `python3 tests/review_server.py target/sigillum target/pebble`, with `TMPDIR` on a disk of 150 MB |
 | Installing and upgrading | `tools/make-test-releases.sh FOLDER`, and `python3 tests/install.py FOLDER target/pebble` on a machine with systemd |
 | Together with Nekyia | `python3 tests/nekyia.py SIGILLUM NEKYIA target/pebble`, as root on a throwaway machine with systemd |
 | The operator skill | [evals/fresh-agent.md](../../evals/fresh-agent.md), with an agent that knows nothing about Sigillum |

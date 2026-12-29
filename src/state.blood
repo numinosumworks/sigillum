@@ -33,7 +33,12 @@ pub struct Goal {
 
 @derive(std.Json, std.Eq)
 @std.Json(deny_unknown_fields)
-pub struct Goals { goals: Vec<Goal> = [] }
+pub struct Goals {
+    goals: Vec<Goal> = [],
+    /// The number that was given last. The next certificate gets another one, because a request that was
+    /// taken back can still be under way with this one.
+    last: u64 = 0,
+}
 
 /// A certificate with its key, in one file, so that they always belong together.
 @derive(std.Json)
@@ -67,6 +72,8 @@ pub struct Course {
     advice: Option<Advice> = .None,
     /// When to ask for advice again.
     ask: i64 = 0,
+    /// Whether the stored certificate is a real one, for when it is damaged. `.None` when that is not known.
+    is_real: Option<bool> = .None,
 }
 
 /// What the data folder has instead of a certificate.
@@ -86,6 +93,8 @@ fn course_file(data: str, id: str) -> str { "$data/courses/$id.json" }
 fn read_settings(data: str) -> Settings needs { std.sys.Fs } fails { Trouble } { load<Settings>(settings_file(data))? ?? Settings {} }
 
 fn read_goals(data: str) -> Vec<Goal> needs { std.sys.Fs } fails { Trouble } { (load<Goals>(goals_file(data))? ?? Goals {}).goals.clone() }
+
+fn last_number(data: str) -> u64 needs { std.sys.Fs } fails { Trouble } { (load<Goals>(goals_file(data))? ?? Goals {}).last }
 
 /// The DNS key, or empty when the owner has not given one.
 fn read_dns_key(data: str) -> str needs { std.sys.Fs } fails { Trouble } {
@@ -167,6 +176,26 @@ struct Revocations { all: Vec<Revocation> = [] }
 
 fn revocations_file(data: str) -> str { "$data/revocations.json" }
 
-fn read_revocations(data: str) -> Vec<Revocation> needs { std.sys.Fs } fails { Trouble } { (load<Revocations>(revocations_file(data))? ?? Revocations {}).all.clone() }
+/// What Let's Encrypt knows, in a file of its own, because the task that tells it must not write the
+/// file above while the owner adds something to it.
+@derive(std.Json)
+struct ToldList { chains: Vec<str> = [] }
+
+priv fn told_file(data: str) -> str { "$data/told.json" }
+
+fn note_told(data: str, r: Revocation) needs { std.sys.Fs } fails { Trouble } {
+    let chains = (load<ToldList>(told_file(data))? ?? ToldList {}).chains.clone()
+    chains.push(sha256_hex(std.bytes.of_str(r.chain)))
+    // `revoke` keeps 100.
+    if chains.len() > 200 { chains = chains.slice(chains.len() - 200, chains.len()) }
+    save(told_file(data), ToldList { chains })?
+}
+
+fn read_revocations(data: str) -> Vec<Revocation> needs { std.sys.Fs } fails { Trouble } {
+    let all = (load<Revocations>(revocations_file(data))? ?? Revocations {}).all.clone()
+    let told = (load<ToldList>(told_file(data))? ?? ToldList {}).chains.clone()
+    for r in mut all { if told.contains(sha256_hex(std.bytes.of_str(r.chain))) { r.told = true } }
+    all
+}
 
 fn is_revoked(data: str, s: Stored) -> bool needs { std.sys.Fs } fails { Trouble } { read_revocations(data)?.any { r => r.chain == s.chain } }

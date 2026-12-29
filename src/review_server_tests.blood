@@ -64,12 +64,15 @@ test "with real certificates off, a request for more names asks for what its pre
         save_stored("/data", "a.home.example", review_stored(["a.home.example"], true, 1))?
         assert !read_settings("/data")?.live
         let args = "{\"names\":[\"a.home.example\",\"secret.home.example\"]}"
-        let preview = as_user(1000, "request", args, "")?
-        let says_test = (preview.effects ?? Effects { action: "", target: "", lines: [] }).lines.any { l => l.contains("a test certificate") }
-        assert agent("request", args)?.changed
+        // The author chose to refuse it: a test certificate would break the apps, and a real one lists the name.
+        let refused = agent("request", args)?
+        assert refused.code == "APPROVAL_NEEDED" && refused.next[0].action == "sudo sigillum live on"
         let goals = read_goals("/data")?
-        let want = wanted_now(goals[0], try read_stored("/data", "a.home.example"), Course {}, Situation { now: seconds_now() }) ?? Want { names: [], real: false, why: "" }
-        assert want.names.len() == 2 && want.real != says_test
+        assert goals[0].names == ["a.home.example"]
+        // The same when the names were asked for before real ones were turned off.
+        let both: Vec<str> = ["a.home.example", "secret.home.example"]
+        assert wanted_now(Goal { names: both, ..goals[0].clone() }, try read_stored("/data", "a.home.example"), Course {}, Situation { now: seconds_now() }).is_none()
+        assert as_owner("live", "{\"on\":true}")?.changed && agent("request", args)?.changed
     }
 }
 

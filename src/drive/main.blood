@@ -45,7 +45,7 @@ fn get(data: str, services: sigillum.Services, real: bool, names: Vec<str>) need
     sigillum.clean_dns(data, c)?
     let id = sigillum.folder_of(names[0])
     let wish = sigillum.Wish { id: id.clone(), names: names.clone(), allowed: names.clone(), directory: if real { services.letsencrypt.clone() } else { services.letsencrypt_test.clone() }, real }
-    let made = sigillum.get_certificate(data, c, wish)?
+    let made = sigillum.get_certificate(data, c, wish) { => .Ok(()) }?
     std.sys.write_text("$data/fullchain.pem", made.chain)?
     std.sys.write_text("$data/privkey.pem", made.key)?
     sigillum.forget_order(data, id)?

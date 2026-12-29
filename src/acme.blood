@@ -85,12 +85,15 @@ priv fn problem_of(r: Reply) -> Problem { std.json.decode<Problem>(r.body) ?? Pr
 
 /// This account does not exist at Let's Encrypt any more. It is made again.
 const ACCOUNT_GONE: str = "ACCOUNT_GONE"
+/// This certificate was declared invalid before.
+const REVOKED_BEFORE: str = "REVOKED_BEFORE"
 
 priv fn refusal(r: Reply) -> Trouble {
     let p = problem_of(r)
     let why: str = if p.detail == "" { "with status ${r.status}" } else { "with this reason: ${shown(p.detail)}" }
     // With 503, the server is busy, and this account has not reached a limit.
     if p.kind.ends_with(":rateLimited") && r.status != 503 { return Trouble { code: "CERTIFICATE_LIMIT_REACHED", cause: "Let's Encrypt has had too many requests, and answered $why", wait: std.num.max(r.wait, 3600) } }
+    if p.kind.ends_with(":alreadyRevoked") { return Trouble { code: REVOKED_BEFORE, cause: "This certificate is invalid already" } }
     if p.kind.ends_with(":accountDoesNotExist") { return Trouble { code: ACCOUNT_GONE, cause: "Let's Encrypt does not know this account" } }
     if r.status >= 500 || r.status == 429 || r.status == 0 { return Trouble { code: SILENT, cause: "Let's Encrypt cannot help now, and answered $why", wait: r.wait } }
     Trouble { code: "REQUEST_REFUSED", cause: "Let's Encrypt refused this $why", wait: r.wait }
@@ -164,5 +167,7 @@ fn ask_advice(directory: str, cert: [u8]) -> Option<Advice> needs { Web } fails 
     let start = std.time.parse_rfc3339(w.start) catch { std.Malformed { .. } => fail damaged("renewal advice") }
     let end = std.time.parse_rfc3339(w.end) catch { std.Malformed { .. } => fail damaged("renewal advice") }
     if end.ns <= start.ns { fail damaged("renewal advice") }
-    .Some(Advice { start: start.ns / 1_000_000_000, end: end.ns / 1_000_000_000, again: std.num.clamp(r.wait, 3600, 86400) })
+    let from = start.ns / 1_000_000_000
+    // Both can be in the same second.
+    .Some(Advice { start: from, end: std.num.max(end.ns / 1_000_000_000, from + 1), again: std.num.clamp(r.wait, 3600, 86400) })
 }

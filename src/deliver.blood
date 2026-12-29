@@ -97,7 +97,8 @@ fn hand_over(own: str, s: Stored) needs { std.sys.Fs } fails { std.sys.IoError }
     let n: u64 = if before.is_empty() { 1 } else { before[before.len() - 1] + 1 }
     let new = "$own/.v$n"
     std.sys.Fs.create_dir_mode(new, SHARED_FOLDER)?
-    errdefer std.sys.Fs.remove_tree(new) ?? ()
+    let is_used = false
+    errdefer { if !is_used { std.sys.Fs.remove_tree(new) ?? () } }
     for (name, text) in [("fullchain.pem", s.chain.clone()), ("privkey.pem", s.key.clone())] {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$new/$name"), .CreateNew, SHARED_FILE)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -106,6 +107,7 @@ fn hand_over(own: str, s: Stored) needs { std.sys.Fs } fails { std.sys.IoError }
     }
     flush_folder(new)?
     put_link(own, "current", ".v$n")?
+    is_used = true
     for name in ["fullchain.pem", "privkey.pem"] { if !(is_link("$own/$name", "current/$name") ?? false) { put_link(own, name, "current/$name")? } }
     flush_folder(own)?
     // The one before stays, for a program that is reading it now.
@@ -165,16 +167,17 @@ fn watch_folders(data: str) needs { Log, std.sys.Fs, std.sys.Clock } {
 }
 
 /// The first person in the group, or `.None`. Only a service may be in a group that can read keys
-/// (rule S7). People and agents are users with a number from 1000, and all in the group of Sigillum.
+/// (rule S7). People and agents are users with a number from 1000, and all in the group of Sigillum,
+/// also when it is their main group. Its own user is no agent.
 fn person_in(groups: str, users: str, group: str) -> Option<str> {
     let (number, members) = group_line(groups, group)
-    let (_, agents) = group_line(groups, "sigillum")
+    let (own, agents) = group_line(groups, "sigillum")
     for line in users.split("\n") {
         let f = line.split(":")
         if f.len() < 4 || f[0] == "root" { continue }
         if !members.contains(f[0]) && !(number != "" && f[3] == number) { continue }
         let uid = number_in(f[2]) ?? 0
-        if uid >= 1000 && uid != 65534 || agents.contains(f[0]) { return .Some(f[0].clone()) }
+        if uid >= 1000 && uid != 65534 || agents.contains(f[0]) || f[0] != "sigillum" && own != "" && f[3] == own { return .Some(f[0].clone()) }
     }
     .None
 }

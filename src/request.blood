@@ -94,7 +94,8 @@ priv fn check_limit(data: str, wish: Wish, order: str) needs { std.sys.Fs, std.s
     if next > 0 { fail Trouble { code: "CERTIFICATE_LIMIT_REACHED", cause: "Sigillum asked for $REAL_A_WEEK real certificates for these names within a week, and stops there because Let's Encrypt gives five. The next one is possible at ${time_text(next)}", wait: std.num.max(next - seconds_now(), 1).to_u64() } }
 }
 
-fn time_text(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: seconds * 1_000_000_000 }) }
+/// Times that do not fit, such as the year 9999, are shown as the last one that does.
+fn time_text(seconds: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: std.num.clamp(seconds, 0, 9_223_372_036) * 1_000_000_000 }) }
 
 /// Counts this order before it is finished, so that a crash or a restart cannot hide it.
 priv fn count_order(data: str, wish: Wish, order: str) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
@@ -117,19 +118,21 @@ fn forget_order(data: str, id: str) needs { std.sys.Fs } fails { Trouble } { for
 
 /// Gets a certificate. It can be stopped at any moment and called again: it then goes on with the
 /// request that was open. The caller saves the certificate and then calls `forget_order`.
-pub fn get_certificate(data: str, c: Cloudflare, wish: Wish) -> Issued needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+/// Waiting for DNS can take ten minutes, so `check` is called before every step that cannot be taken
+/// back, and fails when the certificate is not wanted any more.
+pub fn get_certificate(data: str, c: Cloudflare, wish: Wish, check: || -> Result<(), Trouble>) -> Issued needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
     if not_allowed(wish.allowed, wish.names) is .Some(name) { fail Trouble { code: "NAME_NOT_ALLOWED", cause: "The owner has not allowed ${shown(name)}" } }
-    try { get_once(data, c, wish)? } catch {
+    try { get_once(data, c, wish, check)? } catch {
         Trouble { code, .. } if code == ACCOUNT_GONE => {
             forget(account_file(data, wish.directory))?
             forget_order(data, wish.id)?
-            get_once(data, c, wish)?
+            get_once(data, c, wish, check)?
         }
         _ => ?,
     }
 }
 
-priv fn get_once(data: str, c: Cloudflare, wish: Wish) -> Issued needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn get_once(data: str, c: Cloudflare, wish: Wish, check: || -> Result<(), Trouble>) -> Issued needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
     let a = open_account(data, wish.directory)?
     let path = order_file(data, wish.id)
     // An open request that cannot be read is worth nothing.
@@ -155,11 +158,12 @@ priv fn get_once(data: str, c: Cloudflare, wish: Wish) -> Issued needs { Web, st
         }
         match order.status {
             "pending" => if !is_proved {
-                prove(mut a, data, c, wish, order)?
+                prove(mut a, data, c, wish, order, check)?
                 is_proved = true
                 continue
             },
             "ready" => {
+                check()?
                 if finish(mut a, data, wish, path, mut open, order)? { continue }
             }
             "processing" => {}
@@ -209,14 +213,14 @@ priv fn finish(mut a: Acme, data: str, wish: Wish, path: str, mut open: OpenOrde
 }
 
 /// Proves every name of the order through DNS, and removes the records again.
-priv fn prove(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Order) needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
-    let done = try prove_all(mut a, data, c, wish, order)
+priv fn prove(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Order, check: || -> Result<(), Trouble>) needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let done = try prove_all(mut a, data, c, wish, order, check)
     // What cannot be removed now stays in the list, and is removed later.
     clean_dns(data, c) ?? ()
     if done is .Err(t) { fail t }
 }
 
-priv fn prove_all(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Order) needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn prove_all(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Order, check: || -> Result<(), Trouble>) needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
     let records: Vec<(str, str, str)> = []
     let questions: Vec<(str, str)> = []
     if order.authorizations.len() > wish.names.len() { fail damaged("an order") }
@@ -234,6 +238,7 @@ priv fn prove_all(mut a: Acme, data: str, c: Cloudflare, wish: Wish, order: Orde
     }
     if records.is_empty() { return }
     wait_until_visible(c, records)?
+    check()?
     for q in questions {
         let _ = say(mut a, q.1, "{}")?
     }

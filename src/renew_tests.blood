@@ -40,7 +40,13 @@ test "what is wanted decides, and a real certificate never becomes a test one" {
     assert asks(goal, .Ok(fake.clone()), Situation { live: true, ..calm }).real
     assert asks(goal, .Ok(stored_for(names, true, 61)), calm).real
     assert asks(goal, .Ok(real.clone()), Situation { is_revoked: true, ..calm }).why.contains("invalid")
-    assert asks(goal, .Err(.Damaged), calm).is_repair
+    // A damaged one is replaced by one of the same kind, and not at all when the kind is not known.
+    for kind in [true, false] {
+        let want = wanted_now(goal, .Err(.Damaged), Course { is_real: .Some(kind) }, calm) ?? Want { names: [], real: !kind, why: "nothing" }
+        assert want.is_repair && want.real == kind
+    }
+    assert asks(goal, .Err(.Damaged), calm).why == "nothing"
+    assert asks(goal, .Err(.Damaged), Situation { live: true, ..calm }).real
     assert asks(Goal { renew: false, ..goal.clone() }, .Ok(stored_for(names, true, 89)), calm).why == "nothing"
 }
 

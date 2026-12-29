@@ -13,8 +13,8 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 1 | Throwaway test, results in `docs/proof.md` | done. A second agent reviewed steps 0 and 1: no serious fault, 7 small ones, repaired |
 | 2 | The conversation with Let's Encrypt | built, tested and reviewed: 2 serious and 4 small faults in steps 2 and 3, repaired. A new agent still checks the repair |
 | 3 | DNS at Cloudflare | built. The test found a real fault on GitHub: records were forgotten when Cloudflare listed them with a wrong id. Repaired. Reviewed together with step 2 |
-| 4 | Storing, handing over and renewing | built and tested on arm64, review is open |
-| 5 | Agent interface | built and tested on arm64, review is open |
+| 4 | Storing, handing over and renewing | built, tested and reviewed: 7 serious and 8 small faults in steps 4 and 5, repaired. [Decision 0006](../adr/0006-repair-damaged-files-during-the-emergency-stop.md) is proposed |
+| 5 | Agent interface | built, tested and reviewed together with step 4 |
 | 6 | Install, upgrade, rollback, uninstall | built. Every check passed in containers on Ubuntu 26.04 and Debian 13. GitHub found too much memory use on Ubuntu 26.04 with arm64, which is repaired. Review is open |
 | 7 | Skills, documents, Nekyia, the fresh agent and the full list | documents and skills are written, the test with Nekyia and the fresh agent passed. Open: review, and the full list on the last commit |
 
@@ -65,6 +65,8 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 | The backup has no keys and no certificates | Every copy of a private key is one more place where it can leak. Sigillum gets new certificates after a restore |
 | The test case where Cloudflare always hides the record of Sigillum now expects a stop, not a certificate | The review found that Sigillum did not read its record back from Cloudflare, which the assignment asks for. With that repaired, this case cannot give a certificate. The checks that no record of the owner changes are the same as before |
 | The service turns off large memory pages in glibc | On arm64 with glibc 2.43 (Ubuntu 26.04) it used 85 MB in rest, of which 80 MB were such pages. Without them it uses 6 MB. **Nekyia is built in the same way and may have the same use there.** That was not measured |
+| An agent cannot add names to a real certificate while real ones are turned off | A test certificate in its place would break the apps, and a real one would list the new name publicly. The answer gives the owner `sudo sigillum live on`. The two tests of the reviewer for this expected one of the two, and now expect the refusal |
+| A damaged certificate is not replaced when nobody knows any more whether it was real, and real ones are off | It would need two damaged files at once. `status` says so |
 | `limit` with a number outside 1 to 100 is `WRONG_USE` for an agent too, not `APPROVAL_NEEDED` | Otherwise the owner would get a command that cannot work. Nothing changes in either case |
 
 ## Blocked

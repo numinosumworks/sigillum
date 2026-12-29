@@ -181,3 +181,37 @@ test "a key that was refused before and is accepted now is tried again first" {
     assert found[0].next[0].needs == "operate" && found[0].cause.contains("accepts the key now")
     assert found[1].cause == "Wrong" && found[1].next.len() == 1
 }
+
+test "a preview does not count any more when something else has changed, also with the same words" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        assert as_owner("allow", naming("*.home.example"))?.changed
+        let preview = as_user(1000, "request", requesting("a.home.example"), "")?
+        assert as_owner("allow", naming("b.example"))?.changed
+        let late = as_user(1000, "request", requesting("a.home.example"), preview.confirm)?
+        assert late.code == "PREVIEW_OUTDATED" && late.effects == preview.effects && read_goals("/data")?.is_empty()
+    }
+}
+
+test "one folder for certificates cannot be inside another" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        assert as_owner("deliver", "{\"folder\":\"/srv/x\",\"group\":\"nekyia-keys\"}")?.changed
+        for folder in ["/srv/x/y", "/srv/x/sigillum-1"] { assert as_owner("deliver", "{\"folder\":\"$folder\",\"group\":\"nekyia-keys\"}")?.code == "WRONG_USE" }
+        assert as_owner("deliver", "{\"folder\":\"/srv/xy\",\"group\":\"nekyia-keys\"}")?.changed
+        assert read_settings("/data")?.folders.len() == 2
+    }
+}
+
+test "restore refuses every group that deliver refuses" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        for group in ["mixed", "nekyia", "sigillum"] {
+            let saved = Backup { v: 1, ok: true, version: VERSION, time: "", settings: Settings { folders: [Delivery { folder: "/srv/x", group: group.clone() }] }, goals: [], counted: [] }
+            assert as_owner("restore", std.json.encode(saved))?.code == "GROUP_NOT_SAFE"
+            assert read_settings("/data")?.folders.is_empty()
+        }
+        let good = Backup { v: 1, ok: true, version: VERSION, time: "", settings: Settings { folders: [Delivery { folder: "/srv/x", group: "nekyia-keys" }] }, goals: [], counted: [] }
+        assert as_owner("restore", std.json.encode(good))?.changed
+    }
+}

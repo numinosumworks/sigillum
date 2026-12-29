@@ -72,6 +72,8 @@ Sigillum gets certificates from Let's Encrypt for the names of a home server, re
 
 **A certificate with the state `stopped`** still works, and ends without being renewed. `sigillum request` with the same names renews it again. Ask the owner first when somebody may have stopped it on purpose.
 
+**Adding a name to a real certificate** needs real certificates to be on. When the owner has turned them off, the answer is `APPROVAL_NEEDED`, and `next` has the command for the owner.
+
 **A certificate that nobody needs** is ended with `sigillum stop`.
 
 **During an emergency stop,** certificates that exist are still renewed with the names that they have, damaged files are still repaired, and records in the DNS are still removed. Nothing can be requested, stopped or changed, and a certificate that was requested but never arrived waits.
