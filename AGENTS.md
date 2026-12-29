@@ -1,6 +1,6 @@
 # Instructions for agents
 
-Sigillum is planned and has no approved design. **Do not write product code yet.** The design comes first, in `docs/design.md`, and the owner must approve it.
+The owner approved [the design](docs/design.md) of Sigillum. **Do not write product code yet.** That waits for a build plan that the owner approves. The first step is the throwaway test in its build order. [Nekyia](https://github.com/numinosumworks/nekyia) comes first, because it is the first program that uses the certificates. Start only when the owner says so.
 
 Rule numbers such as G2 refer to the [shared rules for Blood projects](https://github.com/numinosumworks/.github/blob/main/blood/rules.md). Exceptions are in [RULES.md](RULES.md).
 
@@ -23,7 +23,7 @@ Rule numbers such as G2 refer to the [shared rules for Blood projects](https://g
 
 ## Traps
 
-- Do not send Blood's own TLS over the internet while it is unaudited (BL4). Requesting a certificate needs the internet, so this decides much of the design.
+- Do not send Blood's own TLS over the internet while it is unaudited (BL4). [Decision 0001](docs/adr/0001-use-curl-for-the-internet.md) says that `curl` makes every connection to the internet.
 - Test only against Let's Encrypt's staging server. The normal one has strict limits, and lists every certificate publicly.
 - Never print or log a private key or the DNS key, and never put one in a test, an issue or a commit.
 - Do not write Blood from memory. The language is new and changes often, so use the skill from the pinned release (BL1).
