@@ -173,3 +173,11 @@ test "answers say what is wrong and what to do next, and never show a key" {
         assert as_user(1000, "nothing", "", "")?.code == "UNKNOWN_COMMAND"
     }
 }
+
+test "a key that was refused before and is accepted now is tried again first" {
+    let owners = Step { action: "sudo sigillum dns-key", needs: "owner" }
+    let found = retry_first([FaultReport { code: "DNS_KEY_REFUSED", about: "a.home.example", cause: "Refused", next: [owners.clone()] }, FaultReport { code: "CLOCK_WRONG", about: "clock", cause: "Wrong", next: [owners.clone()] }])
+    assert found[0].next.map({ n => n.action.clone() }) == ["doctor --repair", "sudo sigillum dns-key"]
+    assert found[0].next[0].needs == "operate" && found[0].cause.contains("accepts the key now")
+    assert found[1].cause == "Wrong" && found[1].next.len() == 1
+}

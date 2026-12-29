@@ -268,6 +268,18 @@ priv fn note_fault(mut all: Vec<FaultReport>, about: str, r: Result<(), Trouble>
     if r is .Err(t) && !all.any({ f => f.code == t.code && f.cause == t.cause }) { all.push(fault_of(t.code, about, t.cause, 0)) }
 }
 
+/// The key was refused in an earlier attempt, and Cloudflare accepts it now. Then a new attempt comes
+/// before a new key. The step of the owner stays, because the key may still lack a right.
+fn retry_first(faults: Vec<FaultReport>) -> Vec<FaultReport> {
+    faults.map { f =>
+        if f.code != "DNS_KEY_REFUSED" { f.clone() } else {
+            let next: Vec<Step> = [Step { action: "doctor --repair", needs: "operate" }]
+            for n in f.next { next.push(n.clone()) }
+            FaultReport { code: f.code.clone(), about: f.about.clone(), cause: "${f.cause}. That was an earlier attempt, and Cloudflare accepts the key now", next }
+        }
+    }
+}
+
 /// Looks at everything now, also at the services on the internet. It changes nothing.
 fn doctor_answer(place: Place) -> str needs { Web, Log, std.sys.Fs, std.sys.Clock } {
     let data = place.data.clone()
@@ -282,7 +294,14 @@ fn doctor_answer(place: Place) -> str needs { Web, Log, std.sys.Fs, std.sys.Cloc
     note_fault(mut faults, "public DNS", try check_public_dns(c))
     if c.key == "" { faults.push(fault_of("DNS_KEY_MISSING", "Cloudflare", "The owner has not given a DNS key yet", 0)) } else {
         checked.push("the DNS key, for every allowed name")
-        for zone in key_domains(settings) { note_fault(mut faults, zone, try check_zone(c, zone)) }
+        let domains = key_domains(settings)
+        let is_accepted = !domains.is_empty()
+        for zone in domains {
+            let found = try check_zone(c, zone)
+            if found.is_err() { is_accepted = false }
+            note_fault(mut faults, zone, found)
+        }
+        if is_accepted { faults = retry_first(faults) }
     }
     std.json.encode(HealthReport { v: 1, ok: true, healthy: faults.is_empty(), checked, faults })
 }
