@@ -10,7 +10,7 @@
 
 Certificates for homelabs, built for AI agents to install, run and repair. Written in [Blood](https://blood-lang.org).
 
-> **Status: planned.** There is no design and no code yet. [Tinctura](https://github.com/numinosumworks/tinctura) and [Nekyia](https://github.com/numinosumworks/nekyia) are built first.
+> **Status: planned.** The [design](docs/design.md) is approved, and there is no code yet. [Tinctura](https://github.com/numinosumworks/tinctura) and [Nekyia](https://github.com/numinosumworks/nekyia) are built first.
 
 ## What it will do
 
@@ -31,21 +31,11 @@ One person with a home server or a few machines, and an AI agent that looks afte
 - **The key for your DNS is powerful.** Whoever has it can change the domain, so a separate domain for the homelab is the safest choice.
 - **Blood is in early pre-alpha** and changes often.
 
-## Open questions
-
-The design has to answer these first:
-
-- How it reaches Let's Encrypt and the DNS provider without using Blood's unaudited encryption on the internet (rule BL4). The proposal is to call `curl`, which needs an exception to L1
-- Which DNS providers the first version supports. Cloudflare is the proposed first one
-- Where private keys and the DNS key are kept, and how an agent is kept away from them
-- How it hands a new certificate to Nekyia and to other programs
-- When it renews. Lifetimes are getting shorter, and Let's Encrypt can say when to renew (ARI)
-- Whether one wildcard certificate is enough, so that public lists do not show which services you run
-
 ## Documents
 
 | Document | What it holds |
 |---|---|
+| [Design](docs/design.md) | What Sigillum does, how it works and when it is done |
 | [Decisions](docs/adr/README.md) | Important choices and why they were made |
 | [Rules](RULES.md) | The rules this project follows, and its exceptions |
 | [AGENTS.md](AGENTS.md) | Instructions for agents working on this project |

@@ -6,4 +6,8 @@ Only the owner can approve an exception or change a rule. No exceptions are poss
 
 ## Exceptions
 
-None yet. Each one needs the rule number, the reason and the date it will be looked at again.
+Each one needs the rule number, the reason and when it will be looked at again.
+
+| Rule | Exception | Reason | Looked at again |
+|---|---|---|---|
+| L1 | Sigillum calls the program `curl` for connections to the internet | Blood's encryption is not audited and must stay off the internet (BL4). See [decision 0001](docs/adr/0001-use-curl-for-the-internet.md) | Before the first release, and when Blood's encryption is audited |
