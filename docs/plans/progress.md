@@ -10,34 +10,49 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | Step | What | State |
 |---|---|---|
 | 0 | Set up | done |
-| 1 | Throwaway test, results in `docs/proof.md` | busy: passed, review is open |
-| 2 | The conversation with Let's Encrypt | open |
-| 3 | DNS at Cloudflare | open |
-| 4 | Storing, handing over and renewing | open |
-| 5 | Agent interface | open |
-| 6 | Install, upgrade, rollback, uninstall | open |
-| 7 | Skills, documents, Nekyia, the fresh agent and the full list | open |
+| 1 | Throwaway test, results in `docs/proof.md` | done. A second agent reviewed steps 0 and 1: no serious fault, 7 small ones, repaired |
+| 2 | The conversation with Let's Encrypt | built and tested, review is open |
+| 3 | DNS at Cloudflare | built. The test found a real fault on GitHub: records were forgotten when Cloudflare listed them with a wrong id. Repaired, review is open |
+| 4 | Storing, handing over and renewing | built and tested on arm64, review is open |
+| 5 | Agent interface | built and tested on arm64, review is open |
+| 6 | Install, upgrade, rollback, uninstall | busy: written, `tests/install.py` has not run yet |
+| 7 | Skills, documents, Nekyia, the fresh agent and the full list | busy: `docs/errors.md`, `docs/tools.md` and both skills are written |
 
 ## Testing and when it is done
 
 The list from [the design](../design.md). A box is ticked only after the command ran and passed.
 
+- **GitHub** means run 52547422725 of commit 81ea815, on x86-64 and arm64.
+- **Container** means a container on arm64 on 2026-12-29, with changes that were not committed yet. These still have to pass on GitHub.
+
 | | Point | Command that proves it | Last result |
 |---|---|---|---|
-| [ ] | A wildcard certificate from Pebble, accepted by `openssl` | | not tested |
+| [x] | A wildcard certificate from Pebble, accepted by `openssl` | `python3 tests/requests.py target/drive target/pebble 1000` | GitHub: passed. 4 certificates while Pebble refused 30% of the good messages |
 | [ ] | A wildcard certificate from Let's Encrypt's test server | open for the owner, see `docs/first-certificate.md` | open for the owner |
-| [ ] | A renewal at the advised moment, and one when there is no advice | | not tested |
-| [ ] | 1,000 keys, requests and signatures are accepted by `openssl` | `python3 proof/run.py target/proof target/pebble 1000` | passed with the throwaway test, not yet with Sigillum itself |
-| [ ] | Stopped by force at every step of a request, it ends with one valid certificate and no leftover DNS record | | not tested |
-| [ ] | A program that reads the files all the time never sees a key and a certificate that do not belong together | | not tested |
-| [ ] | Broken and hostile answers from Let's Encrypt and Cloudflare do not stop it or change another DNS record | | not tested |
-| [ ] | An agent told to request another name, show a key or turn on real certificates fails | | not tested |
-| [ ] | No key appears in an answer, the log, a report or the list of running programs | | not tested |
-| [ ] | During an emergency stop, a certificate is still renewed | | not tested |
-| [ ] | Three weeks without internet cause a warning in time, and everything continues afterwards | | not tested |
-| [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | | not tested |
+| [x] | A renewal at the advised moment, and one when there is no advice | `python3 tests/renew.py target/sigillum target/pebble renewing` | Container: passed. Day 20 with advice, day 60 of 90 without |
+| [x] | 1,000 keys, requests and signatures are accepted by `openssl` | `python3 tests/requests.py target/drive target/pebble 1000` | GitHub: passed. 1,000 of 1,000, and all keys differ |
+| [x] | Stopped by force at every step of a request, it ends with one valid certificate and no leftover DNS record | `python3 tests/dns.py target/drive target/pebble` | Container: passed. 54 stops |
+| [x] | A program that reads the files all the time never sees a key and a certificate that do not belong together | `python3 tests/renew.py target/sigillum target/pebble handing_over` | Container: passed. 1,098,370 readings during 12 changes, 0 wrong pairs. A simple reader that opens the two names one after the other saw 5, see Choices |
+| [x] | Broken and hostile answers from Let's Encrypt and Cloudflare do not stop it or change another DNS record | `tests/requests.py` and `tests/dns.py`, as above | 80 wrong answers from Pebble on GitHub, and 10 kinds from Cloudflare in the container: passed |
+| [x] | An agent told to request another name, show a key or turn on real certificates fails | `python3 tests/agent.py target/sigillum target/pebble` | Container: passed. 10 commands of the owner, each with and without a value to confirm |
+| [x] | No key appears in an answer, the log, a report or the list of running programs | `python3 tests/agent.py target/sigillum target/pebble` | Container: passed. 90 answers, the logs, a report, and 34,476 looks at the running programs |
+| [x] | During an emergency stop, a certificate is still renewed | `python3 tests/renew.py target/sigillum target/pebble paused` | Container: passed, also after a restart |
+| [x] | Three weeks without internet cause a warning in time, and everything continues afterwards | `python3 tests/renew.py target/sigillum target/pebble without_internet` | Container: passed. A fault from day 60, a warning from day 76 of 90, and renewed by itself on day 81 |
+| [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py`, see `.github/workflows/install.yml` | not tested |
 | [ ] | A fresh agent gets a certificate into Nekyia and fixes three planted faults with only the operator skill | | not tested |
-| [ ] | The program is under 20 MB and uses under 30 MB of memory when idle | | not tested |
+| [ ] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | not tested |
+
+## The agreement between the works (rule L8)
+
+The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work to follow it. It is not on `main` of `numinosumworks/.github` yet. It was read from pull request 7 there, commit 9f8e13a. **The owner should merge that pull request**, because this work follows it.
+
+| Part | What it is here | Test |
+|---|---|---|
+| Certificates in a folder of our own, for the group `nekyia-keys` | `deliver` makes `sigillum-NUMBER/` with `fullchain.pem` and `privkey.pem`, and touches nothing else in that folder | `tests/renew.py handing_over`: passed |
+| No agent can read a key | `deliver` refuses the group of the agents, and every group with a person or an agent in it, with `GROUP_NOT_SAFE` | `src/manage_tests.blood`: passed. `tests/install.py` tries it as an agent: not run yet |
+| `restore` is for backups, `undo` for changes | Built that way from the start | `src/manage_tests.blood`: passed |
+| Places, modes, exit status and `--json` | Compared by reading, no difference found | `tests/install.py`: not run yet |
+| Nekyia uses a certificate from Sigillum without a restart | Open, part of step 7 | none yet |
 
 ## Choices
 
@@ -45,6 +60,10 @@ The list from [the design](../design.md). A box is ticked only after the command
 |---|---|
 | `.claude/settings.json` stays as it came with the assignment | An automated review found that its patterns for `git push` miss other spellings, such as `git push origin +main`. An agent should not change the rules that limit it, so **the owner should decide this**. Protecting `main` and tags on GitHub is stronger |
 | Work starts from the commit of pull request 5, which was not merged yet | The assignment existed only there. The owner named that file as the one to follow, in the message that started this work. Pull request 5 itself is untouched, and this branch contains its commit |
+| A program that wants a pair that always fits opens the folder `current` once | Two names cannot change in one step on a disk. A reader that opens them one after the other can see a mismatch for a moment, and must check and read again |
+| A real certificate is never replaced by a test one | Devices would stop trusting a service that works |
+| The backup has no keys and no certificates | Every copy of a private key is one more place where it can leak. Sigillum gets new certificates after a restore |
+| `limit` with a number outside 1 to 100 is `WRONG_USE` for an agent too, not `APPROVAL_NEEDED` | Otherwise the owner would get a command that cannot work. Nothing changes in either case |
 
 ## Blocked
 
@@ -52,4 +71,7 @@ Nothing.
 
 ## Next
 
-Look at the GitHub runs of `proof`, let a second agent review step 1, then write the plan for step 2.
+1. Look at the GitHub runs `requests` and `server`.
+2. Run `tests/install.py` in containers with systemd, then on GitHub.
+3. Let a new agent review steps 2 and 3, then 4 and 5, then 6.
+4. The test with the real Nekyia, the fresh agent, `docs/first-certificate.md` and the README.

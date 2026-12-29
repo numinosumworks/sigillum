@@ -11,4 +11,6 @@ blood lint
 blood test
 blood build sigillum.main --opt z -o target/sigillum
 target/sigillum version
+tools/check-errors.sh
+python3 tools/make-docs.py target/sigillum --check
 echo "ok: every quick check passed"
