@@ -10,9 +10,9 @@
 
 Certificates for homelabs, built for AI agents to install, run and repair. Written in [Blood](https://blood-lang.org).
 
-> **Status: planned.** The [design](docs/design.md) is approved, and there is no code yet. [Tinctura](https://github.com/numinosumworks/tinctura) and [Nekyia](https://github.com/numinosumworks/nekyia) are built first.
+> **Status: built, not released.** It is tested with [Pebble](https://github.com/letsencrypt/pebble), a small server for tests that Let's Encrypt makes, and a pretend Cloudflare. It has not been used with a real domain yet: [the first certificate](docs/first-certificate.md) says how the owner does that. [Progress](docs/plans/progress.md) shows what is tested and what is open.
 
-## What it will do
+## What it does
 
 Sigillum requests certificates for your own domain, renews them in time and hands them to the programs that need them, such as [Nekyia](https://github.com/numinosumworks/nekyia). Your devices then trust the services in your home without a warning.
 
@@ -24,10 +24,18 @@ An agent does the work. Sigillum itself enforces what that agent may do, and ris
 
 One person with a home server or a few machines, and an AI agent that looks after them.
 
+## How it works
+
+1. **The owner** installs Sigillum, allows names such as `*.home.example`, enters the DNS key and says which program gets the certificates.
+2. **An agent** requests a certificate for an allowed name. It sees a preview first, and then confirms it.
+3. **Sigillum** proves through DNS that the domain is yours, gets the certificate, hands it over and renews it in time.
+
+An agent can never see a key, request another name or turn on real certificates. The [operator skill](skills/sigillum-operator/SKILL.md) has all the steps.
+
 ## Limits
 
 - **For homelabs only.** It is not meant for production or for large companies.
-- **You need a domain of your own,** at a DNS provider that Sigillum supports.
+- **You need a domain of your own,** with its DNS at Cloudflare. Other providers are not supported yet.
 - **The key for your DNS is powerful.** Whoever has it can change the domain, so a separate domain for the homelab is the safest choice.
 - **Blood is in early pre-alpha** and changes often.
 
@@ -36,6 +44,11 @@ One person with a home server or a few machines, and an AI agent that looks afte
 | Document | What it holds |
 |---|---|
 | [Design](docs/design.md) | What Sigillum does, how it works and when it is done |
+| [Tools](docs/tools.md) | Every command, for agents and for the owner |
+| [Error codes](docs/errors.md) | What each code means and what to do |
+| [The first certificate](docs/first-certificate.md) | How the owner tries it with a real domain |
+| [Operator skill](skills/sigillum-operator/SKILL.md) | For agents that run Sigillum |
+| [Developer skill](skills/sigillum-developer/SKILL.md) | For agents that change Sigillum |
 | [Decisions](docs/adr/README.md) | Important choices and why they were made |
 | [Rules](RULES.md) | The rules this project follows, and its exceptions |
 | [AGENTS.md](AGENTS.md) | Instructions for agents working on this project |
