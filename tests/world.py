@@ -46,7 +46,7 @@ class Answer(Exception):
 
 
 class World:
-    def __init__(self, work, pebble, reject=30, blocked=(), address="127.0.0.1"):
+    def __init__(self, work, pebble, reject=30, blocked=(), address="127.0.0.1", days=None):
         self.work, self.pebble, self.address = pathlib.Path(work), pathlib.Path(pebble).absolute(), address
         self.on_step = lambda when, method, url: None
         self.on_answer = lambda method, url, status, headers, body: (status, headers, body)
@@ -65,6 +65,9 @@ class World:
         self.ports = ports
         config = {"pebble": {"listenAddress": f"127.0.0.1:{ports['acme']}", "managementListenAddress": f"127.0.0.1:{ports['admin']}", "certificate": str(self.ca), "privateKey": str(self.work / "web.key"),
                              "httpPort": 5002, "tlsPort": 5001, "ocspResponderURL": "", "externalAccountBindingRequired": False, "domainBlocklist": list(blocked)}}
+        if days:
+            # Without it, a certificate of Pebble is valid for five years.
+            config["pebble"]["certificateValidityPeriod"] = days * 86400
         (self.work / "pebble.json").write_text(json.dumps(config))
         self.log = open(self.work / "pebble.log", "w")
         quiet = {"stdout": self.log, "stderr": subprocess.STDOUT}

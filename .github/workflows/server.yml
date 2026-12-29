@@ -1,0 +1,35 @@
+name: server
+
+on:
+  pull_request:
+    paths: [src/**, "!src/*_tests.blood", tests/world.py, tests/server.py, tests/renew.py, tests/agent.py, package.*, tools/get-pebble.sh, .github/workflows/server.yml, .github/actions/blood/**]
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    name: ${{ matrix.test }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64]
+        test: [renew.py, agent.py]
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: tools/get-pebble.sh target/pebble
+      - run: blood pkg fetch && blood build sigillum.main --opt z -o target/sigillum
+      # As root, because Sigillum and the agent of the test have users of their own.
+      - run: |
+          sudo install -m 0755 target/sigillum /usr/local/bin/sigillum-under-test
+          sudo python3 -u "tests/$TEST" /usr/local/bin/sigillum-under-test "$PWD/target/pebble"
+        env:
+          TEST: ${{ matrix.test }}
