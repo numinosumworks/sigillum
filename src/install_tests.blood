@@ -11,3 +11,25 @@ test "a new version is not healthy when it does not know everything that the one
         assert worse != text && missing_in(.Some(std.json.decode<StatusReport>(worse)?), "0.2.0", .Some(before.clone())).is_some()
     }
 }
+
+test "a data folder is damaged when it lost something, and not when the owner changed it" {
+    provide { std.sys.MemFs } {
+        for folder in ["/copy", "/data"] {
+            std.sys.Fs.make_dir_all("$folder/certificates")?
+            save(settings_file(folder), Settings { allowed: ["*.home.example"] })?
+            save(goals_file(folder), Goals {})?
+            save_stored(folder, "a.home.example", Stored { chain: "c", key: "k", names: ["a.home.example"], not_before: 0, not_after: 9, got: 0, real: false, directory: "x", number: 1 })?
+        }
+        assert !is_damaged("/data", "/copy")
+        save(settings_file("/data"), Settings { allowed: ["*.new.example"] })?
+        std.sys.Fs.remove(stored_file("/data", "a.home.example"))?
+        assert !is_damaged("/data", "/copy")
+        std.sys.write_text(stored_file("/data", "a.home.example"), "half")?
+        assert is_damaged("/data", "/copy")
+        std.sys.Fs.remove(stored_file("/data", "a.home.example"))?
+        std.sys.Fs.remove(settings_file("/data"))?
+        assert is_damaged("/data", "/copy")
+        std.sys.write_text(settings_file("/data"), "half")?
+        assert is_damaged("/data", "/copy")
+    }
+}

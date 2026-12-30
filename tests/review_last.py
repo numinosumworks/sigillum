@@ -117,7 +117,11 @@ def judge(way, answer, names):
 def after_cut_rollback():
     cut_upgrade()
     use()
-    judge("1: rollback", confirmed("rollback"), [NEW])
+    answer = confirmed("rollback")
+    judge("1: rollback", answer, [NEW])
+    # Added by the author with the repair: the old copy is not lost, and the owner learns where it is.
+    older = pathlib.Path(DATA + "-older")
+    check("1: the old copy is set apart for root only, and the answer names it", (older / "data/certificates/planted.txt").read_text() == "old key" and older.stat().st_mode & 0o077 == 0 and str(older) in str(answer.get("warnings")), answer)
 
 
 def after_cut_upgrade():

@@ -15,7 +15,7 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 | 3 | DNS at Cloudflare | built. The test found a real fault on GitHub: records were forgotten when Cloudflare listed them with a wrong id. Repaired. Reviewed together with step 2 |
 | 4 | Storing, handing over and renewing | built, tested and reviewed: 7 serious and 8 small faults in steps 4 and 5, repaired. The closing review found one serious fault in the repair, also repaired. [Decision 0006](../adr/0006-repair-damaged-files-during-the-emergency-stop.md) is proposed |
 | 5 | Agent interface | built, tested and reviewed together with step 4 |
-| 6 | Install, upgrade, rollback, uninstall | built, tested and reviewed: 3 serious and 8 small faults, repaired. The closing review found three more serious ones, also repaired. **No new agent has looked at these last repairs** |
+| 6 | Install, upgrade, rollback, uninstall | built, tested and reviewed: 3 serious and 8 small faults, repaired. The closing review found three more serious ones, and the review after it one that these repairs had made. All are repaired. **No new agent has looked at the last repair** |
 | 7 | Skills, documents, Nekyia, the fresh agent and the full list | documents and skills are written. The tests with Nekyia and the fresh agent passed before the last two repairs of the program, and were not repeated. Reviewed together with step 6 |
 
 ## Testing and when it is done
@@ -38,7 +38,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [x] | No key appears in an answer, the log, a report or the list of running programs | `python3 tests/agent.py target/sigillum target/pebble` | GitHub: passed. 90 answers, the logs, a report, and at least 758,053 looks at the running programs |
 | [x] | During an emergency stop, a certificate is still renewed | `python3 tests/renew.py target/sigillum target/pebble paused` | GitHub: passed, also after a restart |
 | [x] | Three weeks without internet cause a warning in time, and everything continues afterwards | `python3 tests/renew.py target/sigillum target/pebble without_internet` | GitHub: passed. A fault from day 60, a warning from day 76 of 90, and renewed by itself on day 81 |
-| [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py`, `tests/review_install.py` and `tests/review_closing.py`, see `.github/workflows/install.yml` | Container: all three passed on Ubuntu 26.04 and Debian 13, with the repairs of the closing review. GitHub: the first two passed on be44b9c, on all four systems and both processors. Open until GitHub has passed all three on the newest commit |
+| [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py`, `tests/review_install.py`, `tests/review_closing.py` and `tests/review_last.py`, see `.github/workflows/install.yml` | Container: all four passed on Ubuntu 26.04 and Debian 13, with the last repair. GitHub: the first three passed on 6cb0def on all four systems and both processors, but there `install.py` failed 1 check on the x86-64 machine itself, because of a half-written file that stayed after `uninstall`. That is repaired. Open until GitHub has passed all four on the newest commit |
 | [x] | A fresh agent gets a certificate into Nekyia and fixes three planted faults with only the operator skill | `tests/fresh.py`, see [the result](../../evals/fresh-agent.md) | Container: passed. All ten points, with 4 changes. This was before the repairs in bff5a90 and 984932d, and was not repeated |
 | [x] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | GitHub: passed. Measured in a container: 2.5 MB, and about 6 MB of memory |
 
@@ -85,12 +85,23 @@ On 2026-12-30, an agent that did not write the code read the repairs of 62c7540,
 
 The test for the last one also expected the old number of the folder. That line is gone, because the repair changes the number on purpose. The check that the two numbers differ is the same.
 
+## The review after it
+
+On 2026-12-30, another new agent reviewed be44b9c, 6cb0def and 901e634. Its tests are `src/review_last_tests.blood` and `tests/review_last.py`.
+
+- **Serious, proven by runs:** after an upgrade that was cut off, the copy of the old data was trusted at any age. A later `rollback` or upgrade could bring back a name that the owner had removed, and replace newer keys. Now the copy is only put back when files are missing or cannot be read. Otherwise the data that is there counts. When the copy knows something more, it goes to `/var/lib/sigillum-older`, and the answer says so.
+- **Rare, with the same effect:** a copy that was half deleted looked whole. It now gets another name before it is deleted.
+- **Small, repaired:** a new program is written to the disk before it is moved into place, and `uninstall --with-data` looks for links in the folders of a cut-off upgrade too.
+- **No fault:** 300 random orders of request, stop, undo and restore never gave two certificates in use the same folder.
+
 ## Open faults
 
-1. **The repairs of the closing review were not reviewed by a new agent.**
+1. **The last repair was not reviewed by a new agent.**
 2. Small: `uninstall` deletes the file of its lock while it still holds the lock, so for a very short time another command could start.
 3. Small: after a crash at one exact moment, a renewal can come about a day late.
-4. **Not explained:** on 2026-12-30, `review_server.py full_disk` failed once in a container while it was set up, because the DNS key was refused. 460 repeats of that step did not show it again, 400 of them on a busy machine. The test now prints the reason.
+4. Small: a service that was taken over can put a link in its data folder, and so block upgrades. Stopping the service and deleting the link helps.
+5. Small: `uninstall --with-data` can refuse when the service deletes a file at that moment. Running it again helps.
+6. **Not explained:** on 2026-12-30, `review_server.py full_disk` failed once in a container while it was set up, because the DNS key was refused. 460 repeats of that step did not show it again, 400 of them on a busy machine. The test now prints the reason.
 
 ## Blocked
 
@@ -99,5 +110,5 @@ The test for the last one also expected the old number of the folder. That line 
 ## Next
 
 1. See every workflow green on the newest commit, then tick the point about installing.
-2. Let an agent that did not write the code review the repairs of the closing review.
+2. Let an agent that did not write the code review the last repair, in `src/install.blood`.
 3. Run `tests/nekyia.py` and `tests/fresh.py` again, because the program changed since.
