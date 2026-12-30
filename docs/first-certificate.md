@@ -12,7 +12,7 @@ You need a server with Debian 12 or 13 or Ubuntu 24.04 or 26.04, and a domain wh
 
 ## 2. Install
 
-There is no release yet, so build the program on the server, with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and Clang 16 or newer:
+There is no release yet, so build the program on the server, with [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and Clang 16 or newer:
 
 ```sh
 git clone --branch feat/first-version https://github.com/numinosumworks/sigillum.git

@@ -6,7 +6,7 @@ Rule numbers such as G2 refer to the [shared rules for Blood projects](https://g
 
 ## Checking your work
 
-- Use Blood 0.0.26 and the Blood skill from that same release (BL1).
+- Use Blood 0.0.28 and the Blood skill from that same release (BL1).
 - `tools/check.sh` runs every quick check and exits 0 only when all of them pass.
 - While working, run `blood test <file>` on the files you changed.
 - Report a result only after you ran the command and read its output.

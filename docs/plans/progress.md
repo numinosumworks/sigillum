@@ -38,7 +38,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [x] | No key appears in an answer, the log, a report or the list of running programs | `python3 tests/agent.py target/sigillum target/pebble` | GitHub: passed. 90 answers, the logs, a report, and at least 758,053 looks at the running programs |
 | [x] | During an emergency stop, a certificate is still renewed | `python3 tests/renew.py target/sigillum target/pebble paused` | GitHub: passed, also after a restart |
 | [x] | Three weeks without internet cause a warning in time, and everything continues afterwards | `python3 tests/renew.py target/sigillum target/pebble without_internet` | GitHub: passed. A fault from day 60, a warning from day 76 of 90, and renewed by itself on day 81 |
-| [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py`, `tests/review_install.py`, `tests/review_closing.py` and `tests/review_last.py`, see `.github/workflows/install.yml` | Container: all four passed on Ubuntu 26.04 and Debian 13, with the last repair. GitHub: the first three passed on 6cb0def on all four systems and both processors, but there `install.py` failed 1 check on the x86-64 machine itself, because of a half-written file that stayed after `uninstall`. That is repaired. Open until GitHub has passed all four on the newest commit |
+| [x] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py`, `tests/review_install.py`, `tests/review_closing.py` and `tests/review_last.py`, see `.github/workflows/install.yml` | GitHub: all four passed on 5b9cf8e, on all four systems and both processors. Container: all four passed on Ubuntu 26.04 and Debian 13, also with Blood 0.0.28 |
 | [x] | A fresh agent gets a certificate into Nekyia and fixes three planted faults with only the operator skill | `tests/fresh.py`, see [the result](../../evals/fresh-agent.md) | Container: passed. All ten points, with 4 changes. This was before the repairs in bff5a90 and 984932d, and was not repeated |
 | [x] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | GitHub: passed. Measured in a container: 2.5 MB, and about 6 MB of memory |
 
@@ -58,6 +58,7 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 
 | Choice | Why |
 |---|---|
+| Blood 0.0.28 instead of 0.0.26 | The owner approved this on 2026-12-30. Two lines in `src/agents.blood` changed, and the two grants in `package.blood` name their source. The assignment asks for the version that Tinctura uses, so Tinctura has to follow. `docs/proof.md` keeps the version that it ran with |
 | `.claude/settings.json` stays as it came with the assignment | An automated review found that its patterns for `git push` miss other spellings, such as `git push origin +main`. An agent should not change the rules that limit it, so **the owner should decide this**. Protecting `main` and tags on GitHub is stronger |
 | Work starts from the commit of pull request 5, which was not merged yet | The assignment existed only there. The owner named that file as the one to follow, in the message that started this work. Pull request 5 itself is untouched, and this branch contains its commit |
 | A program that wants a pair that always fits opens the folder `current` once | Two names cannot change in one step on a disk. A reader that opens them one after the other can see a mismatch for a moment, and must check and read again |
@@ -109,6 +110,6 @@ On 2026-12-30, another new agent reviewed be44b9c, 6cb0def and 901e634. Its test
 
 ## Next
 
-1. See every workflow green on the newest commit, then tick the point about installing.
+1. See every workflow green with Blood 0.0.28.
 2. Let an agent that did not write the code review the last repair, in `src/install.blood`.
 3. Run `tests/nekyia.py` and `tests/fresh.py` again, because the program changed since.
