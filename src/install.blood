@@ -414,7 +414,16 @@ fn rollback_program(confirm: str) -> str needs { std.sys.Process, std.sys.Fs, st
     done_answer(effects, [])
 }
 
+/// A link in the place of a folder. Removing it would leave the keys behind it, and what else is in the
+/// folder behind it is not known here.
+fn is_moved(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).ok().map { move st => st.kind == .Symlink } ?? false }
+
 fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    if with_data {
+        for folder in [DATA, "/etc/sigillum", SYSTEM_LOGS] {
+            if is_moved(folder) { fail stopped("UNINSTALL_FAILED", "$folder is a link, and Sigillum does not delete the folder behind it. Nothing was changed", "sudo sigillum uninstall, and then delete $folder and the folder behind it yourself") }
+        }
+    }
     let has_service = exists(UNIT) || exists(PROGRAM)
     let has_data = with_data && (exists(DATA) || exists("/etc/sigillum") || exists(SYSTEM_LOGS))
     let effects = Effects { action: UNINSTALL, target: "sigillum", lines: [] }

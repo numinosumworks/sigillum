@@ -101,7 +101,7 @@ You prepare these, and the owner runs them. Most show a preview first and need `
 | Declare a certificate invalid, when its key may be known to others | `sudo sigillum revoke CERTIFICATE`. A new one comes by itself. This cannot be undone |
 | Change the version | `sudo sigillum upgrade --file PATH`. A version that is not healthy goes back by itself. `sudo sigillum rollback` goes back later, also after an upgrade that was cut off |
 | Save and put back | `sudo sigillum backup FOLDER`, `sudo sigillum restore FILE`. No key and no certificate is in it: Sigillum gets new ones |
-| Remove Sigillum | `sudo sigillum uninstall`. With `--with-data` it also deletes all certificates, keys and names, for good. The files that programs got stay |
+| Remove Sigillum | `sudo sigillum uninstall`. With `--with-data` it also deletes all certificates, keys and names, for good. It refuses when one of its folders is a link: the owner then deletes the folder behind it. A link as data folder is not supported. The files that programs got stay |
 | Read the system's log | `sudo journalctl --unit=sigillum --lines=50` |
 
 **Every name becomes public.** Let's Encrypt lists all certificates where everybody can read them. A name such as `*.home.example` hides the names of the single services.

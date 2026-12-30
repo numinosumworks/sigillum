@@ -301,6 +301,16 @@ with tempfile.TemporaryDirectory(dir="/opt") as folder:
         run("rm", "-r", OWN)
         answer = sigillum("deliver", KEYS, "--group", KEYS_GROUP)
         check("the same deliver again repairs a folder that is gone", answer.get("ok") and wait(lambda: key() == last), (answer, sigillum("status").get("faults")))
+        # The owner moved a folder to another disk. Its keys must not stay behind an answer that they are gone.
+        run("systemctl", "stop", "sigillum")
+        for folder in (DATA, "/etc/sigillum", "/var/log/sigillum"):
+            inside = sorted(os.listdir(folder))
+            os.rename(folder, folder + "-moved")
+            os.symlink(folder + "-moved", folder)
+            answer = confirmed("uninstall", "--with-data")
+            check(f"uninstall with the data refuses a link at {folder} and changes nothing", answer.get("code") == "UNINSTALL_FAILED" and folder in answer.get("cause", "") and os.path.islink(folder) and sorted(os.listdir(folder)) == inside and os.path.exists(PROGRAM) and os.path.exists(UNIT), answer)
+            os.remove(folder)
+            os.rename(folder + "-moved", folder)
         answer = confirmed("uninstall", "--with-data")
         check("uninstall with the data", answer.get("changed"), answer)
         check("the files of Nekyia stay also then", key() == last and owners.exists())
