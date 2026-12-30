@@ -1,0 +1,89 @@
+namespace sigillum
+
+// Review of commit 6cb0def, by an agent that did not write it (rules B3 and B8).
+// Many orders of request, stop, undo, arrival, expiry and restore, with only three free folders for four
+// certificates. After every step, no two certificates that are in use may have the same folder.
+
+fn planted(names: Vec<str>, number: u64, ends: i64) -> Stored { Stored { chain: "c", key: "k", names: names.clone(), not_before: 0, not_after: ends, got: 0, real: false, directory: "x", number } }
+
+/// What two certificates in use share, or empty. In use is one that is renewed, or valid and stored.
+fn shared_folder(data: str, now: i64) -> str needs { std.sys.Fs } fails { Trouble } {
+    let goals = read_goals(data)?.filter { g => g.renew }
+    for g in goals {
+        for o in goals { if o.id != g.id && o.number == g.number { return "${g.id} and ${o.id} are both renewed with ${g.number}" } }
+        for id in stored_ids(data) { if id != g.id && (try read_stored(data, id)) is .Ok(s) && s.number == g.number && s.not_after > now { return "${g.id} is renewed with ${g.number}, which the valid $id has" } }
+    }
+    ""
+}
+
+/// One order of steps. Says what went wrong and after which steps, or nothing.
+fn walk(seed: u64, steps: u64, with_restore: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Trouble } {
+    let data = "/data"
+    let now = seconds_now()
+    for folder in ["certificates", "courses"] {
+        std.sys.Fs.remove_tree("$data/$folder") ?? ()
+        std.sys.Fs.make_dir_all("$data/$folder")?
+    }
+    for file in ["undo.json", "goals.json", "settings.json"] { std.sys.Fs.remove("$data/$file") ?? () }
+    save(settings_file(data), Settings { allowed: ["*.home.example"] })?
+    for n in 1..=17 { save_stored(data, "filler-$n", planted(["filler.example"], n, now + 9_000_000))? }
+    let ids = ["a.home.example", "b.home.example", "c.home.example", "d.home.example"]
+    let trace: Vec<str> = []
+    let saved: Vec<Goal> = []
+    let dice = seed * 7919 + 13
+    for _ in 0..steps {
+        dice = (dice * 1103515245 + 12345) % 2147483648
+        let kind = (dice / 65536) % (if with_restore { 12 } else { 10 })
+        dice = (dice * 1103515245 + 12345) % 2147483648
+        let id = ids[(dice / 65536) % 4].clone()
+        let needed: Vec<str> = []
+        for i in stored_ids(data) { if (try read_stored(data, i)) is .Ok(s) && s.not_after > now { needed.push(i.clone()) } }
+        let plan: Option<Plan> = .None
+        if kind < 3 {
+            trace.push("request $id")
+            plan = (try plan_request(data, [id.clone()])).ok()
+        } else if kind < 5 {
+            trace.push("stop $id")
+            plan = (try plan_stop(data, id)).ok()
+        } else if kind < 7 {
+            trace.push("undo")
+            plan = (try plan_undo(data)).ok()
+        } else if kind < 9 {
+            // As `care_for` stores it.
+            if read_goals(data)?.find({ g => g.id == id && g.renew }) is .Some(g) {
+                trace.push("arrives $id ${g.number}")
+                save_stored(data, id, planted(g.names, g.number, now + 9_000_000))?
+            }
+        } else if kind == 9 {
+            if (try read_stored(data, id)) is .Ok(s) {
+                trace.push("expires $id ${s.number}")
+                save_stored(data, id, planted(s.names, s.number, now - 1))?
+            }
+        } else if kind == 10 {
+            trace.push("backup")
+            saved = read_goals(data)?
+        } else {
+            trace.push("restore")
+            plan = (try plan_restore(data, Backup { v: 1, ok: true, version: VERSION, time: "", settings: Settings { allowed: ["*.home.example"] }, goals: saved.clone(), counted: [] })).ok()
+        }
+        if plan is .Some(p) {
+            write_files(data, p.writes) catch { Refused { cause, .. } => return "not written: $cause" }
+            for i in needed { if !stored_ids(data).contains(i) { return "seed $seed: the valid $i was deleted: ${std.text.join(trace, ", ")}" } }
+        }
+        let fault = shared_folder(data, now)?
+        if fault != "" { return "seed $seed: $fault: ${std.text.join(trace, ", ")}" }
+    }
+    ""
+}
+
+test "last review: no order of request, stop and undo gives two certificates one folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for seed in 0..150 { assert walk(seed, 30, false)? == "" }
+    }
+}
+
+test "last review: also not with restore" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for seed in 0..150 { assert walk(seed, 30, true)? == "" }
+    }
+}
