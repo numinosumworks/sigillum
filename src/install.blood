@@ -13,7 +13,9 @@ const UNIT: str = "/etc/systemd/system/sigillum.service"
 /// program, so it gets only its own ones.
 const FOLDERS_UNIT: str = "/etc/systemd/system/sigillum.service.d/folders.conf"
 const DATA: str = "/var/lib/sigillum"
-/// What Sigillum knew before the upgrade that runs now. Only root can read it, and it goes afterwards.
+/// What Sigillum knew before the upgrade that runs now. Only root can read it. It goes when a version is
+/// healthy with the data folder. After an upgrade that was cut off it can be the only good copy, so the
+/// next change uses it and does not make a new one. In `data` it is whole.
 const STATE_BEFORE: str = "/var/lib/sigillum-before"
 /// The log of changes to the server itself. Only root may change this folder: in the data folder,
 /// a service that was taken over could put a link there and let root write elsewhere.
@@ -194,16 +196,29 @@ fn wait_steady(version: str, before: Option<StatusReport>) needs { std.sys.Proce
     wait_healthy(version, before)?
     let first = main_process()
     std.sys.Clock.sleep(std.time.millis(STEADY_MS))
-    if main_process() != first { fail Unfit { why: "Version $version answered, and then ended by itself" } }
+    if first == "0" || main_process() != first { fail Unfit { why: "Version $version answered, and then ended by itself" } }
     wait_healthy(version, before)?
 }
 
+/// Refuses a data folder that cannot be copied and moved as a whole.
+fn must_be_whole() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    if link_in(DATA)? is .Some(link) { fail Unfit { why: "${quoted(shorten(link, 300))} is a link, so what Sigillum knows cannot be saved first. Nothing was changed" } }
+    if (try run_system("mountpoint", ["-q", DATA])).is_ok() { fail Unfit { why: "$DATA is a disk of its own, so what Sigillum knows could not be put back. Nothing was changed" } }
+}
+
 /// Copies what Sigillum knows, for the case that a new version damages it.
-fn save_state() needs { std.sys.Process } fails { Unfit } {
+fn save_state(before: Option<StatusReport>) needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
     let _ = run_system("rm", ["-r", "-f", STATE_BEFORE])?
     let _ = run_system("install", ["-d", "-m", "0700", STATE_BEFORE])?
-    let _ = run_system("cp", ["-a", DATA, "$STATE_BEFORE/data"])?
+    let _ = run_system("cp", ["-a", DATA, "$STATE_BEFORE/part"])?
+    if before is .Some(b) { std.sys.Fs.write_durable("$STATE_BEFORE/status.json", std.bytes.of_str(std.json.encode(b)), .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "$STATE_BEFORE cannot be written" } } }
+    let _ = run_system("sync", ["-f", STATE_BEFORE])?
 }
+
+/// The answer of the service from when that copy was made.
+fn saved_status() -> Option<StatusReport> needs { std.sys.Fs } { (try std.json.decode<StatusReport>(std.sys.Fs.read_text("$STATE_BEFORE/status.json") ?? "")).ok() }
+
+fn forget_state() needs { std.sys.Process } { let _ = run_system("rm", ["-r", "-f", STATE_BEFORE]) ?? "" }
 
 /// Puts that copy back. The service must not run.
 fn put_state_back() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
@@ -227,16 +242,26 @@ fn put_state_back() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
 /// Uses the program at `candidate` instead of the one now. When it is not healthy, the one before
 /// comes back. What Sigillum knows stays, because it can have asked for a certificate meanwhile. Only
 /// when the version before cannot use that any more, the copy comes back too.
-fn change_program(candidate: str, version: str, before: Option<StatusReport>) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unfit } {
+fn change_program(candidate: str, version: str, now: Option<StatusReport>) needs { std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Unfit } {
+    must_be_whole()?
     let unit = run_system(candidate, ["unit"])?
     // Before anything deletes a copy of the data.
     let _ = run_system("sh", ["-c", FINISH_PUT_BACK])?
     // When the last upgrade was cut off, the program there now was never checked, and this one was.
     let is_cut_off = exists(UNCHECKED)
     let unit_before = if is_cut_off { run_system(UNCHECKED, ["unit"]) ?? service_unit() } else { std.sys.Fs.read_text(UNIT) ?? service_unit() }
-    defer { let _ = run_system("rm", ["-r", "-f", STATE_BEFORE]) ?? "" }
-    save_state()?
-    if !is_cut_off { put_program(PROGRAM, UNCHECKED)? }
+    // The version that was cut off can have damaged the data, so its answer now says nothing.
+    let has_copy = exists("$STATE_BEFORE/data")
+    let before: Option<StatusReport> = if has_copy && saved_status() is .Some(saved) { .Some(saved) } else { now.clone() }
+    try {
+        if !has_copy { save_state(before)? }
+        if !is_cut_off { put_program(PROGRAM, UNCHECKED)? }
+        // Last, so that a copy is only there when a new version can have run since.
+        if !has_copy { let _ = run_system("mv", ["-T", "$STATE_BEFORE/part", "$STATE_BEFORE/data"])? }
+    } catch { Unfit { why } => {
+        if !has_copy { forget_state() }
+        fail Unfit { why }
+    } }
     try {
         put_program(candidate, PROGRAM)?
         write_unit(unit)?
@@ -260,10 +285,14 @@ fn change_program(candidate: str, version: str, before: Option<StatusReport>) ne
                 put_state_back()?
                 restart_service()?
                 wait_healthy(old, before)?
-            } catch { Unfit { why: also } => fail Unfit { why: "$why. The version before was put back, but is not well either: $also" } }
+            } catch { Unfit { why: also } => fail Unfit { why: "$why. The version before was put back, but is not well either: $also. What Sigillum knew before is in $STATE_BEFORE, and the next upgrade or rollback uses it" } }
         }
+        forget_state()
+        // After an upgrade that was cut off, the version before is the one that was asked for.
+        if is_well.is_err() && old == version { return }
         fail Unfit { why: "$why. Version $old runs again" }
     } }
+    forget_state()
     if (version_of(UNCHECKED) ?? "") == version { std.sys.Fs.remove(UNCHECKED) ?? () } else { let _ = run_system("mv", ["-f", UNCHECKED, SPARE])? }
 }
 
@@ -348,7 +377,9 @@ fn remove_service() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
     }
     // Before a copy goes that can be the only one.
     let _ = run_system("sh", ["-c", FINISH_PUT_BACK])?
-    let _ = run_system("rm", ["-r", "-f", PROGRAM, "/usr/local/lib/sigillum", MOUNTS, STATE_BEFORE, "$DATA.part", "$DATA.old"])?
+    let _ = run_system("rm", ["-r", "-f", PROGRAM, "/usr/local/lib/sigillum", MOUNTS, "$DATA.part", "$DATA.old"])?
+    // A whole copy can be the only good one, and goes only together with the data.
+    if !exists("$STATE_BEFORE/data") { forget_state() }
 }
 
 /// The program that this server needs, as releases name it.
@@ -414,18 +445,23 @@ fn rollback_program(confirm: str) -> str needs { std.sys.Process, std.sys.Fs, st
     done_answer(effects, [])
 }
 
-/// A link in the place of a folder. Removing it would leave the keys behind it, and what else is in the
-/// folder behind it is not known here.
-fn is_moved(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).ok().map { move st => st.kind == .Symlink } ?? false }
+/// The first link at or in a folder. Removing a link would leave the keys behind it, and what else is
+/// there is not known here.
+fn link_in(folder: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    if (try std.sys.Fs.lstat(folder)).is_err() { return .None }
+    let found = run_system("find", [folder.clone(), "-type", "l", "-print", "-quit"])?.trim().clone()
+    if found == "" { .None } else { .Some(found) }
+}
 
 fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
     if with_data {
-        for folder in [DATA, "/etc/sigillum", SYSTEM_LOGS] {
-            if is_moved(folder) { fail stopped("UNINSTALL_FAILED", "$folder is a link, and Sigillum does not delete the folder behind it. Nothing was changed", "sudo sigillum uninstall, and then delete $folder and the folder behind it yourself") }
+        for folder in [DATA, STATE_BEFORE, "/etc/sigillum", SYSTEM_LOGS] {
+            let found = link_in(folder) catch { Unfit { why } => fail stopped("UNINSTALL_FAILED", "$why. Nothing was changed", "sudo sigillum uninstall") }
+            if found is .Some(link) { fail stopped("UNINSTALL_FAILED", "${quoted(shorten(link, 300))} is a link, and Sigillum does not delete what is behind it. Nothing was changed", "sudo sigillum uninstall, and then delete $folder and what is behind the link yourself") }
         }
     }
     let has_service = exists(UNIT) || exists(PROGRAM)
-    let has_data = with_data && (exists(DATA) || exists("/etc/sigillum") || exists(SYSTEM_LOGS))
+    let has_data = with_data && (exists(DATA) || exists(STATE_BEFORE) || exists("/etc/sigillum") || exists(SYSTEM_LOGS))
     let effects = Effects { action: UNINSTALL, target: "sigillum", lines: [] }
     if has_service { effects.lines.push("Stops Sigillum and removes its program and its service. No certificate is renewed any more") }
     if has_data { effects.lines.push("Deletes $DATA, /etc/sigillum and $SYSTEM_LOGS, with all certificates, keys, allowed names and logs. This cannot be undone") } else if has_service { effects.lines.push("Keeps $DATA, /etc/sigillum and $SYSTEM_LOGS, with all certificates and keys") }
@@ -436,7 +472,7 @@ fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Proce
         // Stopped before root removes something in the folder of the service.
         remove_service()?
         if has_data {
-            let _ = run_system("rm", ["-r", "-f", DATA, "/etc/sigillum", SYSTEM_LOGS])?
+            let _ = run_system("rm", ["-r", "-f", DATA, STATE_BEFORE, "/etc/sigillum", SYSTEM_LOGS])?
             if has_user() { let _ = run_system("userdel", ["sigillum"])? }
             // The group outlives its user while an agent is a member.
             if (run_system("getent", ["group", "sigillum"]) ?? "") != "" { let _ = run_system("groupdel", ["sigillum"])? }

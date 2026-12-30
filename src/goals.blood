@@ -84,7 +84,7 @@ fn plan_request(data: str, wanted: Vec<str>) -> Plan needs { std.sys.Fs, std.sys
             new.number = free
             // Whatever had this number before has expired, and nobody renews it.
             for g in goals { if g.number == free { after.retain { o => o.id != g.id } } }
-            for other in stored_ids(data) { if other != id && (try read_stored(data, other)) is .Ok(o) && o.number == free { for path in [stored_file(data, other), course_file(data, other)] { removed.push(FileWrite { path: path.clone(), text: .None }) } } }
+            for other in others_with(data, id, free) { for path in [stored_file(data, other), course_file(data, other)] { removed.push(FileWrite { path: path.clone(), text: .None }) } }
             after.push(new.clone())
         }
         for d in settings.folders { lines.push("The files come in ${own_folder(d.folder, new.number)}, readable for the group ${d.group}") }
@@ -99,6 +99,9 @@ fn plan_request(data: str, wanted: Vec<str>) -> Plan needs { std.sys.Fs, std.sys
     for r in removed { writes.push(r.clone()) }
     Plan { effects: Effects { action: "request", target: target.clone(), lines }, writes, basis: basis_of(settings, goals), warnings }
 }
+
+/// The other certificates that are stored with this number.
+priv fn others_with(data: str, id: str, number: u64) -> Vec<str> needs { std.sys.Fs } { stored_ids(data).filter { other => other != id && (try read_stored(data, other)) is .Ok(o) && o.number == number } }
 
 /// The number for a new certificate: the one it had before, or the first after `last` that nothing uses.
 /// One that was stopped and has expired counts as unused.
@@ -140,7 +143,7 @@ fn plan_stop(data: str, about: str) -> Plan needs { std.sys.Fs, std.sys.Clock } 
     Plan { effects: Effects { action: "stop", target: target.clone(), lines }, writes: goal_writes(data, "stop", target, goals, after)?, basis: basis_of(settings, goals) }
 }
 
-fn plan_undo(data: str) -> Plan needs { std.sys.Fs } fails { Refused } {
+fn plan_undo(data: str) -> Plan needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
     let settings = settings_of(data)?
     let goals = goals_of(data)?
     let past = past_of(data)?
@@ -156,9 +159,28 @@ fn plan_undo(data: str) -> Plan needs { std.sys.Fs } fails { Refused } {
     }
     for g in goals { if !last.before.any({ b => b.id == g.id }) { lines.push("The certificate ${g.id} is not requested or renewed any more. Files that exist stay") } }
     let left = past.slice(0, past.len() - 1)
+    // One that comes back can have lost its number to a certificate whose files stay.
+    let after = last.before.clone()
+    let given = last_of(data)?
+    let removed: Vec<FileWrite> = []
+    let gone: Vec<str> = []
+    for i in 0..after.len() {
+        let g = after[i].clone()
+        if gone.contains(g.id) || goals.any({ o => o.id == g.id && o.number == g.number }) || others_with(data, g.id, g.number).is_empty() { continue }
+        let .Some(free) = free_number(data, after, g.id, given) else { fail Refused { code: "WRONG_USE", cause: "Another certificate has the folder of ${g.id} now, and all $MAX_GOALS folders are in use", next: [Step { action: "certificates", needs: "read" }] } }
+        after[i].number = free
+        given = free
+        // As for a request: whatever had this number before has expired, and nobody renews it.
+        for o in after { if o.id != g.id && o.number == free { gone.push(o.id.clone()) } }
+        for other in others_with(data, g.id, free) { for path in [stored_file(data, other), course_file(data, other)] { removed.push(FileWrite { path: path.clone(), text: .None }) } }
+        lines.push("The certificate ${g.id} gets the folder sigillum-$free, because another one has sigillum-${g.number} now")
+    }
+    after.retain { o => !gone.contains(o.id) }
+    let writes: Vec<FileWrite> = [FileWrite { path: past_file(data), text: .Some(std.json.encode(PastList { changes: left })) }, FileWrite { path: goals_file(data), text: .Some(std.json.encode(Goals { goals: after, last: given })) }]
+    for r in removed { writes.push(r.clone()) }
     Plan {
         effects: Effects { action: "undo", target: last.target.clone(), lines },
-        writes: [FileWrite { path: past_file(data), text: .Some(std.json.encode(PastList { changes: left })) }, FileWrite { path: goals_file(data), text: .Some(std.json.encode(Goals { goals: last.before.clone(), last: last_of(data)? })) }],
+        writes,
         basis: "${basis_of(settings, goals)}${past.len()}",
     }
 }

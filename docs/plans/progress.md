@@ -11,18 +11,18 @@ Read [the assignment](first-version.md) first, then continue from "Next".
 |---|---|---|
 | 0 | Set up | done |
 | 1 | Throwaway test, results in `docs/proof.md` | done. A second agent reviewed steps 0 and 1: no serious fault, 7 small ones, repaired |
-| 2 | The conversation with Let's Encrypt | built, tested and reviewed: 2 serious and 4 small faults in steps 2 and 3, repaired. **No new agent has looked at the repair** |
+| 2 | The conversation with Let's Encrypt | built, tested and reviewed: 2 serious and 4 small faults in steps 2 and 3, repaired. The closing review read the repair and found no fault in it |
 | 3 | DNS at Cloudflare | built. The test found a real fault on GitHub: records were forgotten when Cloudflare listed them with a wrong id. Repaired. Reviewed together with step 2 |
-| 4 | Storing, handing over and renewing | built, tested and reviewed: 7 serious and 8 small faults in steps 4 and 5, repaired. **No new agent has looked at the repair.** [Decision 0006](../adr/0006-repair-damaged-files-during-the-emergency-stop.md) is proposed |
+| 4 | Storing, handing over and renewing | built, tested and reviewed: 7 serious and 8 small faults in steps 4 and 5, repaired. The closing review found one serious fault in the repair, also repaired. [Decision 0006](../adr/0006-repair-damaged-files-during-the-emergency-stop.md) is proposed |
 | 5 | Agent interface | built, tested and reviewed together with step 4 |
-| 6 | Install, upgrade, rollback, uninstall | **not done: one serious fault is open, see Open faults.** Reviewed: 3 serious and 8 small faults, repaired. No new agent has looked at the repair |
+| 6 | Install, upgrade, rollback, uninstall | built, tested and reviewed: 3 serious and 8 small faults, repaired. The closing review found three more serious ones, also repaired. **No new agent has looked at these last repairs** |
 | 7 | Skills, documents, Nekyia, the fresh agent and the full list | documents and skills are written. The tests with Nekyia and the fresh agent passed before the last two repairs of the program, and were not repeated. Reviewed together with step 6 |
 
 ## Testing and when it is done
 
 The list from [the design](../design.md). A box is ticked only after the command ran and passed.
 
-- **GitHub** means x86-64 and arm64, on commit 984932d, the last one that changes the program: `check` 52617199579, `proof` 52617199625, `requests` 52617199556 and `server` 52617199558 are green. **`install` 52617199570 is red**, see Open faults.
+- **GitHub** means x86-64 and arm64, on commit 984932d, unless a line names another one. The runs of the newest commit are in pull request 6.
 - **Container** means a container on arm64 on 2026-12-29.
 
 | | Point | Command that proves it | Last result |
@@ -38,7 +38,7 @@ The list from [the design](../design.md). A box is ticked only after the command
 | [x] | No key appears in an answer, the log, a report or the list of running programs | `python3 tests/agent.py target/sigillum target/pebble` | GitHub: passed. 90 answers, the logs, a report, and at least 758,053 looks at the running programs |
 | [x] | During an emergency stop, a certificate is still renewed | `python3 tests/renew.py target/sigillum target/pebble paused` | GitHub: passed, also after a restart |
 | [x] | Three weeks without internet cause a warning in time, and everything continues afterwards | `python3 tests/renew.py target/sigillum target/pebble without_internet` | GitHub: passed. A fault from day 60, a warning from day 76 of 90, and renewed by itself on day 81 |
-| [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py` and `tests/review_install.py`, see `.github/workflows/install.yml` | **Does not pass.** GitHub: `install.py` passed on both processors. `review_install.py` failed 1 check on Ubuntu 24.04, on both processors, and passed on the other three systems |
+| [ ] | Install, upgrade, a broken upgrade and uninstall work on a clean machine | `tests/install.py`, `tests/review_install.py` and `tests/review_closing.py`, see `.github/workflows/install.yml` | Container: all three passed on Ubuntu 26.04 and Debian 13, with the repairs of the closing review. GitHub: the first two passed on be44b9c, on all four systems and both processors. Open until GitHub has passed all three on the newest commit |
 | [x] | A fresh agent gets a certificate into Nekyia and fixes three planted faults with only the operator skill | `tests/fresh.py`, see [the result](../../evals/fresh-agent.md) | Container: passed. All ten points, with 4 changes. This was before the repairs in bff5a90 and 984932d, and was not repeated |
 | [x] | The program is under 20 MB and uses under 30 MB of memory when idle | `tests/install.py` | GitHub: passed. Measured in a container: 2.5 MB, and about 6 MB of memory |
 
@@ -69,13 +69,28 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 | A damaged certificate is not replaced when nobody knows any more whether it was real, and real ones are off | It would need two damaged files at once. `status` says so |
 | `install` on a server where Sigillum is installed but does not run starts it, and replaces a program that is broken | Before, it said that there was nothing to change. The data stays, and nothing is removed when it fails |
 | A new version must keep running for 15 seconds after its first good answer | A version that ends later than that is kept, and `sudo sigillum rollback` helps. A longer wait would make every upgrade slower |
+| The data folder must be a plain folder, not a link and not a disk of its own | Otherwise Sigillum could not put the data back after a failed upgrade, or could say that keys are deleted that are not. It refuses and changes nothing. This can be allowed later |
 | `limit` with a number outside 1 to 100 is `WRONG_USE` for an agent too, not `APPROVAL_NEEDED` | Otherwise the owner would get a command that cannot work. Nothing changes in either case |
+
+## The closing review
+
+On 2026-12-30, an agent that did not write the code read the repairs of 62c7540, bff5a90, 984932d and be44b9c. It proved the last of these faults by a run and found the others by reading. Its tests are `src/review_closing_tests.blood` and `tests/review_closing.py`.
+
+| Serious fault | Repair |
+|---|---|
+| After an upgrade that was cut off, the next `rollback` deleted the only good copy of the data | That copy stays, and is used until a version is healthy with the data |
+| When putting the data back failed, the good copy was deleted too | It stays, also after `uninstall` without `--with-data`. Upgrade and rollback refuse a data folder that is a link, has a link inside or is a disk of its own |
+| `uninstall --with-data` did not see a link inside the data folder, and said that the keys behind it were deleted | It looks through its folders completely, and refuses when there is a link |
+| After `undo`, two certificates could have the same folder | The one that comes back gets a new folder |
+
+The test for the last one also expected the old number of the folder. That line is gone, because the repair changes the number on purpose. The check that the two numbers differ is the same.
 
 ## Open faults
 
-1. **Serious: `uninstall --with-data` can keep the keys and say that it deleted them.** When `/var/lib/sigillum` is a link, for example because the owner moved the data to another disk, `uninstall_service` in `src/install.blood` removes only the link. The folder behind it stays, with all private keys, and the answer is `ok` with the line "Deletes /var/lib/sigillum". `tests/review_install.py`, part `removing`, shows it on Ubuntu 24.04. On the other three systems the service does not start with such a link, so the test does not reach this check there, but the code is the same. It was found 20 minutes before the deadline, too late to repair and test it. Until then, delete the folder behind the link by hand.
-2. **The service does not start when its data folder is a link,** on Debian 12, Debian 13 and Ubuntu 26.04. The documents do not say so.
-3. **The last repairs were not reviewed.** The closing review never started, because the Mac was short of memory for the 90 minutes that it waited.
+1. **The repairs of the closing review were not reviewed by a new agent.**
+2. Small: `uninstall` deletes the file of its lock while it still holds the lock, so for a very short time another command could start.
+3. Small: after a crash at one exact moment, a renewal can come about a day late.
+4. **Not explained:** on 2026-12-30, `review_server.py full_disk` failed once in a container while it was set up, because the DNS key was refused. 460 repeats of that step did not show it again, 400 of them on a busy machine. The test now prints the reason.
 
 ## Blocked
 
@@ -83,7 +98,6 @@ The owner approved `blood/compatibility.md` on 2026-12-29 and asked every work t
 
 ## Next
 
-1. Repair open fault 1: delete what the link points to, or refuse with a clear answer when a data folder is a link. The failing test exists already. Decide then about fault 2.
-2. Let an agent that did not write the code review commits 62c7540, bff5a90 and 984932d.
+1. See every workflow green on the newest commit, then tick the point about installing.
+2. Let an agent that did not write the code review the repairs of the closing review.
 3. Run `tests/nekyia.py` and `tests/fresh.py` again, because the program changed since.
-4. See every workflow green on the last commit, `install` too.

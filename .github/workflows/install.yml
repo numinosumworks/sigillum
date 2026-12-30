@@ -2,7 +2,7 @@ name: install
 
 on:
   pull_request:
-    paths: [src/**, "!src/*_tests.blood", install.sh, tests/install.py, tests/review_install.py, tests/world.py, tools/make-*.sh, tools/system.Dockerfile, .github/workflows/install.yml, .github/actions/blood/**, package.lock]
+    paths: [src/**, "!src/*_tests.blood", install.sh, tests/install.py, tests/review_install.py, tests/review_closing.py, tests/world.py, tools/make-*.sh, tools/system.Dockerfile, .github/workflows/install.yml, .github/actions/blood/**, package.lock]
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, arm64]
-        test: [install.py, review_install.py]
+        test: [install.py, review_install.py, review_closing.py]
         include:
           - {arch: x86_64, runner: ubuntu-24.04}
           - {arch: arm64, runner: ubuntu-24.04-arm}

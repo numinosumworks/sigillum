@@ -1,0 +1,25 @@
+namespace sigillum
+
+// Closing review of the repairs of steps 4 and 5, by an agent that did not write them (rules B3 and B8).
+
+test "two certificates have different folders, also after a request that was taken back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed, Offline, Log.Files("/data"), Manage.Server(PLACE) } {
+        prepare()?
+        assert as_owner("allow", naming("*.home.example"))?.changed
+        // The certificate for a has ended and is not renewed, and every number was given once.
+        let ended = Stored { chain: "a", key: "a", names: ["a.home.example"], not_before: -9, not_after: -1, got: -9, real: false, directory: "x", number: 1 }
+        save_stored("/data", "a.home.example", ended)?
+        save(goals_file("/data"), Goals { goals: [Goal { id: "a.home.example", names: ["a.home.example"], renew: false, number: 1 }], last: MAX_GOALS })?
+        assert agent("request", requesting("b.home.example"))?.changed
+        let b = read_goals("/data")?.find({ g => g.id == "b.home.example" }) ?? Goal { id: "", names: [], number: 0 }
+        // It arrives, and is still valid when the request is taken back.
+        save_stored("/data", b.id, Stored { chain: "b", key: "b", names: b.names.clone(), not_before: 0, not_after: 9_000_000_000, got: 0, real: false, directory: "x", number: b.number })?
+        assert agent("undo", "")?.changed
+        assert agent("request", requesting("a.home.example"))?.changed
+        let a = read_goals("/data")?.find({ g => g.id == "a.home.example" }) ?? Goal { id: "", names: [], number: 0 }
+        assert a.renew
+        // Its files are still handed over, so it must not have the folder of the other one.
+        assert stored_ids("/data").contains("b.home.example")
+        assert read_stored("/data", "b.home.example")?.number != a.number
+    }
+}

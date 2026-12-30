@@ -42,7 +42,8 @@ NAME, GROUP, DAY = "photos.home.example", "sigillum-test-keys", 86400
 def prepare(world, s, live=False):
     s.start(0)
     s.do("allow", "*.home.example")
-    assert s.give_key()["changed"]
+    answer = s.give_key()
+    assert answer["changed"], answer
     if live:
         s.do("live", "on")
     folder = s.work / "certs"
@@ -251,9 +252,13 @@ def full_disk(world, s):
     key = (own / "privkey.pem").read_bytes()
     disk = os.statvfs(s.work)
     assert disk.f_blocks * disk.f_frsize < 200 << 20, "this needs a small disk at /tmp"
-    s.do("revoke", NAME)
     filled = s.work / "filled"
     with open(filled, "wb", buffering=0) as big:
+        # Almost full before the certificate is revoked. Otherwise the new one can come while the disk fills.
+        disk = os.statvfs(s.work)
+        for _ in range((disk.f_bavail * disk.f_frsize >> 20) - 2):
+            big.write(b"x" * (1 << 20))
+        s.do("revoke", NAME)
         for size in (1 << 20, 4096, 1):
             try:
                 while True:
@@ -261,7 +266,8 @@ def full_disk(world, s):
             except OSError:
                 pass
         time.sleep(12)
-        assert fits(own) and (own / "privkey.pem").read_bytes() == key, "the old pair is gone"
+        assert fits(own), "the pair does not belong together"
+        assert (own / "privkey.pem").read_bytes() == key, "the old pair is gone"
         a = s.ask("request", "x.home.example", agent=True)
         b = s.ask("request", "x.home.example", "--confirm", a["confirm"], agent=True)
         assert not b["ok"] and b["code"] in ("CHANGES_NOT_SAFE", "DATA_UNREADABLE"), b
