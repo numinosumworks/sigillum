@@ -44,7 +44,7 @@ One person with a home server or a few machines, and an AI agent that looks afte
 
 *Sigillum* is Latin for seal. A seal shows who something comes from and that nobody has changed it, which is what a certificate does. Alchemists closed their vessel with the seal of Hermes, where "hermetically sealed" comes from.
 
-Sigillum is one of the Numinosum Works projects for homelabs, with [Tinctura](https://github.com/numinosumworks/tinctura), [Nekyia](https://github.com/numinosumworks/nekyia), [Rubedo](https://github.com/numinosumworks/rubedo), [Rosarium](https://github.com/numinosumworks/rosarium) and [Vas](https://github.com/numinosumworks/vas). Each one works on its own.
+Sigillum is one of the Numinosum Works projects for homelabs, with [Tinctura](https://github.com/numinosumworks/tinctura), [Nekyia](https://github.com/numinosumworks/nekyia), [Rosarium](https://github.com/numinosumworks/rosarium), [Vas](https://github.com/numinosumworks/vas), [Circulatio](https://github.com/numinosumworks/circulatio) and [Draconis](https://github.com/numinosumworks/draconis). Each one works on its own.
 
 ## Licence
 
