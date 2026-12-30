@@ -29,6 +29,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -253,8 +254,10 @@ def full_disk(world, s):
     disk = os.statvfs(s.work)
     assert disk.f_blocks * disk.f_frsize < 200 << 20, "this needs a small disk at /tmp"
     filled = s.work / "filled"
+    # No new certificate can be ordered until the disk is full. Otherwise it can come before that.
+    is_full = threading.Event()
+    world.on_answer = lambda method, url, status, headers, body: ("order" in url and is_full.wait(45), (status, headers, body))[1]
     with open(filled, "wb", buffering=0) as big:
-        # Almost full before the certificate is revoked. Otherwise the new one can come while the disk fills.
         disk = os.statvfs(s.work)
         for _ in range((disk.f_bavail * disk.f_frsize >> 20) - 2):
             big.write(b"x" * (1 << 20))
@@ -265,6 +268,7 @@ def full_disk(world, s):
                     big.write(b"x" * size)
             except OSError:
                 pass
+        is_full.set()
         time.sleep(12)
         assert fits(own), "the pair does not belong together"
         assert (own / "privkey.pem").read_bytes() == key, "the old pair is gone"
