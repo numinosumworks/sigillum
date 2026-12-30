@@ -311,6 +311,9 @@ with tempfile.TemporaryDirectory(dir="/opt") as folder:
             check(f"uninstall with the data refuses a link at {folder} and changes nothing", answer.get("code") == "UNINSTALL_FAILED" and folder in answer.get("cause", "") and os.path.islink(folder) and sorted(os.listdir(folder)) == inside and os.path.exists(PROGRAM) and os.path.exists(UNIT), answer)
             os.remove(folder)
             os.rename(folder + "-moved", folder)
+        # What an upgrade can leave that was stopped by force while it wrote these. The comparison below finds them.
+        for half in ("/etc/systemd/system/.sigillum.service.blood-tmp-1-2", PROGRAM + ".part"):
+            pathlib.Path(half).write_text("half")
         answer = confirmed("uninstall", "--with-data")
         check("uninstall with the data", answer.get("changed"), answer)
         check("the files of Nekyia stay also then", key() == last and owners.exists())

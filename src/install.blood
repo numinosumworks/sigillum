@@ -377,7 +377,9 @@ fn remove_service() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
     }
     // Before a copy goes that can be the only one.
     let _ = run_system("sh", ["-c", FINISH_PUT_BACK])?
-    let _ = run_system("rm", ["-r", "-f", PROGRAM, "/usr/local/lib/sigillum", MOUNTS, "$DATA.part", "$DATA.old"])?
+    let _ = run_system("rm", ["-r", "-f", PROGRAM, "$PROGRAM.part", "/usr/local/lib/sigillum", MOUNTS, "$DATA.part", "$DATA.old"])?
+    // What a command leaves that is stopped by force while it writes the unit.
+    let _ = run_system("find", [std.path.parent(UNIT) ?? UNIT, "-maxdepth", "1", "-type", "f", "-name", ".sigillum.service.blood-tmp-*", "-delete"])?
     // A whole copy can be the only good one, and goes only together with the data.
     if !exists("$STATE_BEFORE/data") { forget_state() }
 }
