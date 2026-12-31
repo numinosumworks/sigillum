@@ -121,7 +121,7 @@ def after_cut_rollback():
     judge("1: rollback", answer, [NEW])
     # Added by the author with the repair: the old copy is not lost, and the owner learns where it is.
     older = pathlib.Path(DATA + "-older")
-    check("1: the old copy is set apart for root only, and the answer names it", (older / "data/certificates/planted.txt").read_text() == "old key" and older.stat().st_mode & 0o077 == 0 and str(older) in str(answer.get("warnings")), answer)
+    check("1: the old copy is set apart for root only, and the answer names it", (older / "1/data/certificates/planted.txt").read_text() == "old key" and older.stat().st_mode & 0o077 == 0 and str(older) in str(answer.get("warnings")), answer)
 
 
 def after_cut_upgrade():
@@ -151,7 +151,7 @@ def half_copy():
     use(take_back=False)
     # `rm` was cut off in the copy. This state is made by hand.
     os.remove(BEFORE + "/data/certificates/planted.txt")
-    os.remove(BEFORE + "/status.json")
+    pathlib.Path(BEFORE, "status.json").unlink(missing_ok=True)  # Versions since then do not write it.
     judge("4: a new version that destroys the settings", upgrade("ends"), [OLD, NEW])
 
 

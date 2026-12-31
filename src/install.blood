@@ -13,12 +13,11 @@ const UNIT: str = "/etc/systemd/system/sigillum.service"
 /// program, so it gets only its own ones.
 const FOLDERS_UNIT: str = "/etc/systemd/system/sigillum.service.d/folders.conf"
 const DATA: str = "/var/lib/sigillum"
-/// What Sigillum knew before the upgrade that runs now. Only root can read it. It goes when a version is
-/// healthy with the data folder. After an upgrade that was cut off it can be the only good copy, so the
-/// next change uses it when the data folder is damaged. In `data` it is whole.
+/// What Sigillum knew before the change that runs now. Only root can read it. In `data` it is whole. When
+/// it is there at another time, a change was cut off, and it can have the only good copy of a file.
 const STATE_BEFORE: str = "/var/lib/sigillum-before"
-/// Such a copy when the data folder is not damaged, but the copy knows more. Only the owner can say
-/// whether that was taken away on purpose, so it is never put back by itself.
+/// Such copies, each in a folder with a number, that have something which the data folder has not. Only
+/// the owner can say whether that was taken away on purpose, so they are never put back or deleted here.
 const STATE_OLDER: str = "/var/lib/sigillum-older"
 /// The log of changes to the server itself. Only root may change this folder: in the data folder,
 /// a service that was taken over could put a link there and let root write elsewhere.
@@ -212,16 +211,12 @@ fn must_be_whole() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
 }
 
 /// Copies what Sigillum knows, for the case that a new version damages it.
-fn save_state(before: Option<StatusReport>) needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+fn save_state() needs { std.sys.Process } fails { Unfit } {
     let _ = run_system("rm", ["-r", "-f", STATE_BEFORE])?
     let _ = run_system("install", ["-d", "-m", "0700", STATE_BEFORE])?
     let _ = run_system("cp", ["-a", DATA, "$STATE_BEFORE/part"])?
-    if before is .Some(b) { std.sys.Fs.write_durable("$STATE_BEFORE/status.json", std.bytes.of_str(std.json.encode(b)), .Stable) catch { std.sys.IoError { .. } => fail Unfit { why: "$STATE_BEFORE cannot be written" } } }
     let _ = run_system("sync", ["-f", STATE_BEFORE])?
 }
-
-/// The answer of the service from when that copy was made.
-fn saved_status() -> Option<StatusReport> needs { std.sys.Fs } { (try std.json.decode<StatusReport>(std.sys.Fs.read_text("$STATE_BEFORE/status.json") ?? "")).ok() }
 
 /// Renames the copy first, so that half a copy never looks like a whole one.
 fn forget_state() needs { std.sys.Process, std.sys.Fs } {
@@ -233,34 +228,92 @@ fn forget_state() needs { std.sys.Process, std.sys.Fs } {
 
 fn is_plain(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(st) && st.kind == .File }
 
-/// Whether the data folder lost something that the copy has and that no command ever takes away.
-/// What the owner changed since then is no damage.
-fn is_damaged(data: str, copy: str) -> bool needs { std.sys.Fs } {
-    for path in [settings_file(""), goals_file(""), key_file("")] { if exists("$copy$path") && !is_plain("$data$path") { return true } }
-    if (try read_settings(data)).is_err() || (try read_goals(data)).is_err() || (try read_dns_key(data)).is_err() { return true }
-    if exists("$copy/certificates") && !exists("$data/certificates") { return true }
-    for id in stored_ids(data) {
-        if !is_plain(stored_file(data, id)) { return true }
-        if (try read_stored(data, id)) is .Err(e) && e is .Damaged && (try read_stored(copy, id)).is_ok() { return true }
+/// The files in a data folder that nobody can make again: what the owner decided, and the keys.
+fn precious(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<str> = []
+    for path in [settings_file(""), goals_file(""), key_file(""), revocations_file("")] { if std.sys.Fs.exists("$folder$path")? { all.push(path.clone()) } }
+    for sub in ["/certificates", "/accounts"] {
+        if std.sys.Fs.exists("$folder$sub")? { for e in std.sys.Fs.list("$folder$sub")? { all.push("$sub/${e.name}") } }
     }
-    false
+    all
 }
 
-/// Decides about a copy that an upgrade left when it was cut off. True means that it is needed.
-fn needs_copy(now: Option<StatusReport>) -> bool needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
-    if !exists("$STATE_BEFORE/data") { return false }
-    if is_damaged(DATA, "$STATE_BEFORE/data") { return true }
-    let version: str = if now is .Some(s) { s.version.clone() } else { "" }
-    if saved_status() is .Some(saved) && missing_in(now, version, .Some(saved)).is_none() { forget_state() } else {
-        let _ = run_system("rm", ["-r", "-f", STATE_OLDER])?
-        let _ = run_system("mv", ["-T", STATE_BEFORE, STATE_OLDER])?
-    }
-    false
+/// Whether Sigillum can use this file. A certificate must also have its right sum.
+fn is_good(folder: str, path: str) -> bool needs { std.sys.Fs } {
+    let whole = "$folder$path"
+    if !is_plain(whole) { return false }
+    if path == settings_file("") { return (try read_settings(folder)).is_ok() }
+    if path == goals_file("") { return (try read_goals(folder)).is_ok() }
+    if path == key_file("") { return (try read_dns_key(folder)).is_ok() }
+    if path == revocations_file("") { return (try load<Revocations>(whole)).is_ok() }
+    if path.starts_with("/accounts/") { return (try load<SavedAccount>(whole)).is_ok() }
+    if path.starts_with("/certificates/") && path.ends_with(".json") { return (try read_stored(folder, path[14..path.len() - 5])).is_ok() }
+    true
 }
 
-/// What the owner must know about a copy that was set apart.
+/// The files that are damaged in the data folder and good in the copy. What the owner changed is no damage.
+/// A certificate or an account that is missing alone is none either: a command can have taken it away.
+fn damaged_in(data: str, copy: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = precious(copy) catch { std.sys.IoError { .. } => return [] }
+    all.filter { path =>
+        let is_there = (try std.sys.Fs.lstat("$data$path")).is_ok()
+        let can_go = (path.starts_with("/certificates/") && exists("$data/certificates")) || (path.starts_with("/accounts/") && exists("$data/accounts"))
+        (is_there || !can_go) && !is_good(data, path) && is_good(copy, path)
+    }
+}
+
+fn is_damaged(data: str, copy: str) -> bool needs { std.sys.Fs } { !damaged_in(data, copy).is_empty() }
+
+fn is_same(data: str, copy: str, path: str) -> bool needs { std.sys.Fs } {
+    is_plain("$data$path") && is_plain("$copy$path") && (try std.sys.Fs.read("$data$path")) is .Ok(a) && (try std.sys.Fs.read("$copy$path")) is .Ok(b) && a == b
+}
+
+/// Whether the data folder has every precious file of the copy, byte for byte. Only then may the copy go.
+fn has_all(data: str, copy: str) -> bool needs { std.sys.Fs } {
+    let all = precious(copy) catch { std.sys.IoError { .. } => return false }
+    all.all { path => is_same(data, copy, path) }
+}
+
+/// Deletes the copy when it has nothing of its own, and sets it apart otherwise.
+fn settle_copy() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    if has_all(DATA, "$STATE_BEFORE/data") {
+        forget_state()
+        return
+    }
+    let _ = run_system("install", ["-d", "-m", "0700", STATE_OLDER])?
+    let n: u64 = 1
+    while exists("$STATE_OLDER/$n") { n += 1 }
+    let _ = run_system("mv", ["-T", STATE_BEFORE, "$STATE_OLDER/$n"])?
+}
+
+/// Uses a copy that is left from a change that was cut off: files that are damaged now come back from it,
+/// one by one, and all others stay. True when there were such files. The service is then stopped.
+fn repair_from_copy() -> bool needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
+    let copy = "$STATE_BEFORE/data"
+    if !exists(copy) { return false }
+    let is_needed = is_damaged(DATA, copy)
+    if is_needed {
+        // Stopped, so that it cannot put a link where root writes now.
+        let _ = run_system("systemctl", ["stop", "sigillum"])?
+        must_be_whole()?
+        let part = "$DATA/repair.part"
+        for path in damaged_in(DATA, copy) {
+            let folder = std.path.parent("$DATA$path") ?? DATA
+            if !exists(folder) { let _ = run_system("install", ["-d", "-m", "0700", "-o", "sigillum", "-g", "sigillum", folder])? }
+            let _ = run_system("rm", ["-r", "-f", part.clone()])?
+            let _ = run_system("cp", ["-a", "$copy$path", part.clone()])?
+            if !is_plain("$DATA$path") { let _ = run_system("rm", ["-r", "-f", "$DATA$path"])? }
+            let _ = run_system("mv", ["-T", "-f", part.clone(), "$DATA$path"])?
+        }
+        let _ = run_system("sync", ["-f", DATA])?
+    }
+    settle_copy()?
+    is_needed
+}
+
+/// What the owner must know about copies that were set apart.
 fn older_warnings() -> Vec<str> needs { std.sys.Fs } {
-    if exists(STATE_OLDER) { ["$STATE_OLDER has what Sigillum knew before an upgrade that was cut off, with private keys. It is not used. Delete it when nothing is missing"] } else { [] }
+    if exists(STATE_OLDER) { ["$STATE_OLDER has what Sigillum knew before an earlier upgrade or rollback, with private keys. It is not used. Delete it when nothing is missing"] } else { [] }
 }
 
 /// Puts that copy back. The service must not run.
@@ -293,16 +346,20 @@ fn change_program(candidate: str, version: str, now: Option<StatusReport>) needs
     // When the last upgrade was cut off, the program there now was never checked, and this one was.
     let is_cut_off = exists(UNCHECKED)
     let unit_before = if is_cut_off { run_system(UNCHECKED, ["unit"]) ?? service_unit() } else { std.sys.Fs.read_text(UNIT) ?? service_unit() }
-    // Of damaged data, an answer of the service now says nothing.
-    let has_copy = needs_copy(now)?
-    let before: Option<StatusReport> = if has_copy && saved_status() is .Some(saved) { .Some(saved) } else { now.clone() }
+    let was_repaired = repair_from_copy() catch { Unfit { why } => {
+        restart_service() ?? ()
+        fail Unfit { why }
+    } }
+    // An answer from before the repair says nothing.
+    let before: Option<StatusReport> = if was_repaired { .None } else { now.clone() }
     try {
-        if !has_copy { save_state(before)? }
+        save_state()?
         if !is_cut_off { put_program(PROGRAM, UNCHECKED)? }
         // Last, so that a copy is only there when a new version can have run since.
-        if !has_copy { let _ = run_system("mv", ["-T", "$STATE_BEFORE/part", "$STATE_BEFORE/data"])? }
+        let _ = run_system("mv", ["-T", "$STATE_BEFORE/part", "$STATE_BEFORE/data"])?
     } catch { Unfit { why } => {
-        if !has_copy { forget_state() }
+        forget_state()
+        if was_repaired { restart_service() ?? () }
         fail Unfit { why }
     } }
     try {
@@ -321,6 +378,9 @@ fn change_program(candidate: str, version: str, now: Option<StatusReport>) needs
             write_unit(unit_before)?
             restart_service()?
             wait_healthy(old, before)?
+            if is_damaged(DATA, "$STATE_BEFORE/data") { fail Unfit { why: "Version $version damaged the data folder" } }
+            // Without an answer from before, only the files say whether the new version took something away.
+            if before.is_none() && [settings_file(""), goals_file(""), key_file("")].any({ path => exists("$STATE_BEFORE/data$path") && !is_same(DATA, "$STATE_BEFORE/data", path) }) { fail Unfit { why: "Version $version changed what the owner decided" } }
         }
         if is_well.is_err() {
             try {
@@ -328,14 +388,15 @@ fn change_program(candidate: str, version: str, now: Option<StatusReport>) needs
                 put_state_back()?
                 restart_service()?
                 wait_healthy(old, before)?
-            } catch { Unfit { why: also } => fail Unfit { why: "$why. The version before was put back, but is not well either: $also. What Sigillum knew before is in $STATE_BEFORE, and the next upgrade or rollback uses it" } }
+            } catch { Unfit { why: also } => fail Unfit { why: "$why. The version before was put back, but is not well either: $also. What Sigillum knew before is in $STATE_BEFORE, and the next upgrade or rollback takes damaged files from it" } }
         }
-        forget_state()
+        // When this fails, the copy stays for the next change.
+        settle_copy() ?? ()
         // After an upgrade that was cut off, the version before is the one that was asked for.
         if is_well.is_err() && old == version { return }
         fail Unfit { why: "$why. Version $old runs again" }
     } }
-    forget_state()
+    settle_copy() ?? ()
     if (version_of(UNCHECKED) ?? "") == version { std.sys.Fs.remove(UNCHECKED) ?? () } else { let _ = run_system("mv", ["-f", UNCHECKED, SPARE])? }
 }
 
@@ -362,7 +423,9 @@ fn with_log(effects: Effects, code: str, action: str, work: || -> Result<(), Unf
     log_system(effects, "")
     if work() is .Err(e) {
         log_system(effects, "failed: ${e.why}")
-        fail stopped(code, e.why, action)
+        let cause = e.why.clone()
+        if code == "UPGRADE_FAILED" { for w in older_warnings() { cause.push(". $w") } }
+        fail stopped(code, cause, action)
     }
     log_system(effects, "done")
 }
@@ -420,10 +483,10 @@ fn remove_service() needs { std.sys.Process, std.sys.Fs } fails { Unfit } {
     }
     // Before a copy goes that can be the only one.
     let _ = run_system("sh", ["-c", FINISH_PUT_BACK])?
-    let _ = run_system("rm", ["-r", "-f", PROGRAM, "$PROGRAM.part", "/usr/local/lib/sigillum", MOUNTS, "$DATA.part", "$DATA.old"])?
+    let _ = run_system("rm", ["-r", "-f", PROGRAM, "$PROGRAM.part", "/usr/local/lib/sigillum", MOUNTS, "$DATA.part", "$DATA.old", "$STATE_BEFORE.gone"])?
     // What a command leaves that is stopped by force while it writes the unit.
     let _ = run_system("find", [std.path.parent(UNIT) ?? UNIT, "-maxdepth", "1", "-type", "f", "-name", ".sigillum.service.blood-tmp-*", "-delete"])?
-    // A whole copy can be the only good one, and goes only together with the data.
+    // A whole copy can have the only good file, and goes only together with the data.
     if !exists("$STATE_BEFORE/data") { forget_state() }
 }
 
@@ -510,7 +573,10 @@ fn uninstall_service(with_data: bool, confirm: str) -> str needs { std.sys.Proce
     let effects = Effects { action: UNINSTALL, target: "sigillum", lines: [] }
     if has_service { effects.lines.push("Stops Sigillum and removes its program and its service. No certificate is renewed any more") }
     if has_data { effects.lines.push("Deletes $DATA, /etc/sigillum and $SYSTEM_LOGS, with all certificates, keys, allowed names and logs. This cannot be undone") } else if has_service { effects.lines.push("Keeps $DATA, /etc/sigillum and $SYSTEM_LOGS, with all certificates and keys") }
-    for copy in [STATE_BEFORE, STATE_OLDER] { if exists(copy) { effects.lines.push(if with_data { "Deletes $copy, a copy of the data from before an upgrade that was cut off" } else { "Keeps $copy, a copy of the data from before an upgrade that was cut off" }) } }
+    for copy in [STATE_BEFORE, STATE_OLDER] { if exists(copy) { effects.lines.push(if with_data { "Deletes $copy, with what Sigillum knew before an earlier upgrade or rollback" } else { "Keeps $copy, with what Sigillum knew before an earlier upgrade or rollback, also private keys" }) } }
+    let halves: Vec<str> = []
+    for f in ["$DATA.part", "$DATA.old", "$STATE_BEFORE.gone"] { if exists(f) { halves.push(f.clone()) } }
+    if !halves.is_empty() { effects.lines.push("Cleans up ${std.text.join(halves, ", ")}, which a change left that was cut off") }
     if !effects.lines.is_empty() { effects.lines.push("The files that other programs got stay, also the private keys") }
     if effects.lines.is_empty() { return std.json.encode(ChangeAnswer { v: 1, ok: true }) }
     if unless_confirmed(effects, [], if with_data { "uninstall --with-data" } else { UNINSTALL }, confirm) is .Some(preview) { return preview }

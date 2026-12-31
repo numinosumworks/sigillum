@@ -33,3 +33,28 @@ test "a data folder is damaged when it lost something, and not when the owner ch
         assert is_damaged("/data", "/copy")
     }
 }
+
+test "a copy may go only when the data folder has all its files, and only damaged files come back from it" {
+    provide { std.sys.MemFs } {
+        for folder in ["/copy", "/data"] {
+            std.sys.Fs.make_dir_all("$folder/certificates")?
+            save(settings_file(folder), Settings { allowed: ["*.home.example"] })?
+            save(goals_file(folder), Goals {})?
+            for id in ["a.home.example", "b.home.example"] { save_stored(folder, id, Stored { chain: "c", key: "k", names: [id.clone()], not_before: 0, not_after: 9, got: 0, real: false, directory: "x", number: 1 })? }
+        }
+        assert has_all("/data", "/copy")
+        // The owner changed a name, and one certificate is damaged. Only that one comes back.
+        save(settings_file("/data"), Settings { allowed: ["*.new.example"] })?
+        std.sys.write_text(stored_file("/data", "b.home.example"), "half")?
+        assert !has_all("/data", "/copy") && damaged_in("/data", "/copy") == ["/certificates/b.home.example.json"]
+        // What is damaged in the copy too cannot come back.
+        std.sys.write_text(stored_file("/copy", "b.home.example"), "half")?
+        assert damaged_in("/data", "/copy").is_empty()
+        // More in the data folder is no reason to keep the copy, and less is one.
+        save(settings_file("/data"), Settings { allowed: ["*.home.example"] })?
+        std.sys.write_text("/data/certificates/new.txt", "new")?
+        assert has_all("/data", "/copy")
+        std.sys.Fs.remove(stored_file("/data", "a.home.example"))?
+        assert !has_all("/data", "/copy") && damaged_in("/data", "/copy").is_empty()
+    }
+}

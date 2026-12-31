@@ -226,6 +226,8 @@ with tempfile.TemporaryDirectory(dir="/opt") as folder:
         check("an upgrade shows what it does first", preview.get("confirm") and "0.1.0" in str(preview) and "0.2.0" in str(preview) and version() == "0.1.0", preview)
         answer = upgrade("second")
         check("the upgrade works, and keeps the certificate", answer.get("changed") and version() == "0.2.0" and certificate().get("state") == "valid" and key() == first, answer)
+        copies = lambda: [DATA + end for end in ("-before", "-older", ".part", ".old") if os.path.exists(DATA + end)]
+        check("a normal upgrade leaves no copy of the keys behind", copies() == [], copies())
         check("the same version again changes nothing", upgrade("second").get("changed") is False)
         answer = upgrade("first")
         check("an older version is refused", answer.get("code") == "RELEASE_INVALID" and version() == "0.2.0", answer)
@@ -259,6 +261,7 @@ with tempfile.TemporaryDirectory(dir="/opt") as folder:
         check("rollback goes back to the version before", upgraded.get("changed") and version() == "0.1.0" and key() == first, upgraded)
         check("a name that was taken away stays away", sigillum("status")["allowed"] == ["*.home.example"], sigillum("status"))
         check("a second rollback goes forward again", confirmed("rollback").get("changed") and version() == "0.2.0")
+        check("upgrades that fail or are cut off leave none either when nothing was lost", copies() == [], copies())
         check("after all this, an agent still cannot read a key", agent_reads_keys() == [], agent_reads_keys())
         confirmed("revoke", NAME)
         check("and Sigillum still replaces a certificate", wait(lambda: key() not in (b"", first), 90), sigillum("status"))
