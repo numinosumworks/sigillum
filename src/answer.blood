@@ -1,0 +1,14 @@
+namespace sigillum
+
+/// What to do next, and the permission it needs.
+@derive(std.Json, std.JsonSchema, std.Eq)
+pub struct Step { action: str, needs: str }
+
+/// A command that could not run, as JSON.
+@derive(std.Json, std.JsonSchema)
+pub struct Failure { v: u64, ok: bool, code: str, cause: str, next: Vec<Step> }
+
+/// One refusal with one next step, as JSON.
+fn failure(code: str, cause: str, move next: Step) -> str {
+    std.json.encode(Failure { v: 1, ok: false, code: code.clone(), cause: cause.clone(), next: [next] })
+}

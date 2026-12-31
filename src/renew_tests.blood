@@ -1,0 +1,63 @@
+namespace sigillum
+
+fn stored_for(names: Vec<str>, real: bool, days_old: i64) -> Stored { Stored { chain: "chain", key: "key", names: names.clone(), not_before: 0, not_after: (90 - days_old) * DAY + NOW, got: NOW - days_old * DAY, real, directory: "https://ca.example/directory" } }
+
+const NOW: i64 = 1_800_000_000
+
+fn goal_for(names: Vec<str>) -> Goal { Goal { id: folder_of(names[0]), names: names.clone() } }
+
+/// What is asked for, or `nothing`.
+fn asks(goal: Goal, found: Result<Stored, NoCertificate>, at: Situation) -> Want { wanted_now(goal, found, Course {}, at) ?? Want { names: [], real: false, why: "nothing" } }
+
+test "a certificate is renewed when a third of its time is left, whatever its time is" {
+    for days in [7i64, 47, 90] {
+        let s = Stored { got: 0, not_after: days * DAY, ..stored_for(["a.home.example"], true, 0) }
+        assert renew_time(s, .None, "") == (days * DAY - days * DAY / 3, false)
+    }
+}
+
+test "advice moves the moment, but never past a sixth before the end or into the first day" {
+    let s = stored_for(["a.home.example"], true, 0)
+    let (at, by_advice) = renew_time(s, .Some(Advice { start: NOW + 20 * DAY, end: NOW + 22 * DAY, again: 3600 }), "name")
+    assert by_advice && at >= NOW + 20 * DAY && at < NOW + 22 * DAY
+    // Always the same moment for the same certificate.
+    assert renew_time(s, .Some(Advice { start: NOW + 20 * DAY, end: NOW + 22 * DAY, again: 60 }), "name").0 == at
+    assert !renew_time(s, .Some(Advice { start: NOW + 80 * DAY, end: NOW + 82 * DAY, again: 3600 }), "name").1
+    // A window in the past means: now, but not again and again.
+    assert renew_time(s, .Some(Advice { start: 0, end: 10, again: 3600 }), "name") == (NOW + DAY, true)
+}
+
+test "what is wanted decides, and a real certificate never becomes a test one" {
+    let names: Vec<str> = ["a.home.example"]
+    let goal = goal_for(names)
+    let real = stored_for(names, true, 10)
+    let fake = stored_for(names, false, 10)
+    let calm = Situation { now: NOW }
+    assert asks(goal, .Err(.Missing), calm) == Want { names: names.clone(), real: false, why: "it was requested" }
+    assert asks(goal, .Err(.Missing), Situation { live: true, ..calm }).real
+    assert asks(goal, .Ok(real.clone()), calm).why == "nothing"
+    assert asks(goal, .Ok(fake.clone()), calm).why == "nothing"
+    assert asks(goal, .Ok(fake.clone()), Situation { live: true, ..calm }).real
+    assert asks(goal, .Ok(stored_for(names, true, 61)), calm).real
+    assert asks(goal, .Ok(real.clone()), Situation { is_revoked: true, ..calm }).why.contains("invalid")
+    // A damaged one is replaced by one of the same kind, and not at all when the kind is not known.
+    for kind in [true, false] {
+        let want = wanted_now(goal, .Err(.Damaged), Course { is_real: .Some(kind) }, calm) ?? Want { names: [], real: !kind, why: "nothing" }
+        assert want.is_repair && want.real == kind
+    }
+    assert asks(goal, .Err(.Damaged), calm).why == "nothing"
+    assert asks(goal, .Err(.Damaged), Situation { live: true, ..calm }).real
+    assert asks(Goal { renew: false, ..goal.clone() }, .Ok(stored_for(names, true, 89)), calm).why == "nothing"
+}
+
+test "during the emergency stop, existing certificates are renewed as they are, and nothing else happens" {
+    let more: Vec<str> = ["a.home.example", "b.home.example"]
+    let goal = goal_for(more)
+    let paused = Situation { now: NOW, live: true, is_paused: true }
+    assert asks(goal, .Err(.Missing), paused).why == "nothing"
+    assert asks(goal, .Ok(stored_for(["a.home.example"], false, 10)), paused).why == "nothing"
+    let old = asks(goal, .Ok(stored_for(["a.home.example"], false, 61)), paused)
+    assert old.names == ["a.home.example"] && !old.real
+    // Without the stop, the other names are asked for at once.
+    assert asks(goal, .Ok(stored_for(["a.home.example"], true, 1)), Situation { is_paused: false, ..paused }).names == more
+}

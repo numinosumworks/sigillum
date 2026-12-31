@@ -1,0 +1,118 @@
+namespace proof
+
+/// `proof samples FOLDER COUNT` writes keys, requests and signatures. `proof get DIRECTORY NAME DNS
+/// CA FOLDER` gets a certificate from Pebble, with Pebble's own DNS server for tests.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let args = std.os.args()
+    try {
+        if args.len() == 3 && args[0] == "samples" {
+            samples(args[1], std.num.parse_u64(args[2])?)?
+        } else if args.len() == 6 && args[0] == "get" {
+            get(Wanted { directory: args[1].clone(), name: args[2].clone(), dns: args[3].clone(), ca: args[4].clone(), folder: args[5].clone() })?
+        } else {
+            return 2
+        }
+        0
+    } catch {
+        WebFault { why } => stop(why),
+        std.sys.IoError { path, .. } => stop("cannot use $path"),
+        std.os.Errno { .. } => stop("no random numbers"),
+        std.json.Bad { .. } => stop("an answer is not as expected"),
+        tls.BadSignature { .. } => stop("cannot sign"),
+        tls.BadDer { .. } => stop("a signature has an unexpected form"),
+        std.Malformed { .. } => stop("the count is not a number"),
+        std.Overflow { .. } => stop("the count is too large"),
+        e => stop("the key is not usable: $e"),
+    }
+}
+
+priv fn stop(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+priv fn samples(folder: str, count: u64) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, tls.BadSignature, tls.ServerConfigError } {
+    for i in 0..count {
+        let k = make_key()?
+        let message = std.sys.Random.bytes(1 + i % 300)?
+        std.sys.write_text("$folder/$i.key", key_pem(k))?
+        std.sys.write_text("$folder/$i.csr", pem("CERTIFICATE REQUEST", request(k, ["*.home$i.example", "home$i.example"])?))?
+        std.sys.Fs.write("$folder/$i.sig", sign(k, message)?)?
+        std.sys.Fs.write("$folder/$i.message", message)?
+    }
+}
+
+priv fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+/// One conversation with Pebble.
+struct Talk { key: Key, account: str, nonce: str, ca: str, folder: str }
+
+priv fn jwk(k: Key) -> str { "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${b64(k.point.view_of()[1..33])}\",\"y\":\"${b64(k.point.view_of()[33..65])}\"}" }
+
+priv fn say(mut t: Talk, url: str, payload: str) -> Answered needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { WebFault, std.os.Errno, tls.BadSignature, tls.ServerConfigError, tls.BadDer } {
+    for _ in 0..10 {
+        let who = if t.account == "" { "\"jwk\":${jwk(t.key)}" } else { "\"kid\":${std.json.encode(t.account)}" }
+        let head = b64(std.bytes.of_str("{\"alg\":\"ES256\",$who,\"nonce\":${std.json.encode(t.nonce)},\"url\":${std.json.encode(url)}}"))
+        let body = b64(std.bytes.of_str(payload))
+        let signature = raw_signature(sign(t.key, std.bytes.of_str("$head.$body"))?)?
+        let a = ask(Asked { url: url.clone(), ca: t.ca.clone(), body: "{\"protected\":\"$head\",\"payload\":\"$body\",\"signature\":\"${b64(signature)}\"}" }, t.folder)?
+        t.nonce = a.nonce.clone()
+        // Pebble refuses good nonces on purpose now and then.
+        if a.status == 400 && a.body.contains("badNonce") { continue }
+        if a.status >= 300 { fail WebFault { why: "$url answered ${a.status}: ${a.body}" } }
+        return a
+    }
+    fail WebFault { why: "no nonce was accepted" }
+}
+
+priv fn text_at(body: str, key: str) -> str fails { std.json.Bad } { std.json.Cursor.new(std.bytes.of_str(body)).field(key)?.as_str()? }
+
+/// What `get` was asked for.
+struct Wanted { directory: str, name: str, dns: str, ca: str, folder: str }
+
+priv fn get(w: Wanted) needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { WebFault, std.os.Errno, tls.BadSignature, tls.ServerConfigError, tls.BadDer, std.json.Bad, std.sys.IoError } {
+    let places = ask(Asked { url: w.directory.clone(), ca: w.ca.clone() }, w.folder)?.body
+    let t = Talk { key: make_key()?, account: "", nonce: "", ca: w.ca.clone(), folder: w.folder.clone() }
+    t.nonce = ask(Asked { url: text_at(places, "newNonce")?, ca: w.ca.clone() }, w.folder)?.nonce.clone()
+    t.account = say(mut t, text_at(places, "newAccount")?, "{\"termsOfServiceAgreed\":true}")?.location.clone()
+    let order = say(mut t, text_at(places, "newOrder")?, "{\"identifiers\":[{\"type\":\"dns\",\"value\":${std.json.encode(w.name)}}]}")?
+    let place = order.location.clone()
+    let at = std.json.Cursor.new(std.bytes.of_str(order.body)).field("authorizations")?.index(0)?.as_str()?
+    let proofs = say(mut t, at, "")?.body
+    let list = std.json.Cursor.new(std.bytes.of_str(proofs)).field("challenges")?
+    // The name that was asked for, never one from an answer.
+    let host = if w.name.starts_with("*.") { w.name[2..].clone() } else { w.name.clone() }
+    while list.next_elem()? is .Some(c) {
+        if c.str_or("type", "")? != "dns-01" { continue }
+        let answer = "${c.field("token")?.as_str()?}.${b64(std.crypto.sha256(std.bytes.of_str(jwk(t.key))))}"
+        set_dns(w.dns, "_acme-challenge.$host.", b64(std.crypto.sha256(std.bytes.of_str(answer))))?
+        let _ = say(mut t, c.field("url")?.as_str()?, "{}")?
+    }
+    wait_for(mut t, place, "ready")?
+    let k = make_key()?
+    let csr = request(k, [w.name.clone()])?
+    let _ = say(mut t, text_at(order.body, "finalize")?, "{\"csr\":\"${b64(csr)}\"}")?
+    let done = wait_for(mut t, place, "valid")?
+    let chain = say(mut t, text_at(done, "certificate")?, "")?.body
+    std.sys.write_text("${w.folder}/fullchain.pem", chain)?
+    std.sys.write_text("${w.folder}/privkey.pem", key_pem(k))?
+}
+
+priv fn wait_for(mut t: Talk, place: str, wanted: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { WebFault, std.os.Errno, tls.BadSignature, tls.ServerConfigError, tls.BadDer, std.json.Bad } {
+    for _ in 0..30 {
+        let body = say(mut t, place, "")?.body
+        let status = text_at(body, "status")?
+        if status == wanted { return body }
+        if status == "invalid" { fail WebFault { why: "the order is invalid: $body" } }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail WebFault { why: "the order did not become $wanted" }
+}
+
+/// Pebble's DNS server for tests takes records over plain HTTP, on this machine only.
+priv fn set_dns(dns: str, host: str, value: str) needs { std.sys.Process } fails { WebFault } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    for a in ["-q", "--silent", "--fail", "--proto", "=http", "--connect-timeout", "5", "--max-time", "10", "--max-filesize", "65536", "--data", "{\"host\":\"$host\",\"value\":\"$value\"}", "$dns/set-txt"] { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some([])
+    let _ = std.sys.Process.run(cmd) catch { _ => fail WebFault { why: "the DNS server for tests does not answer" } }
+}

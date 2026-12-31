@@ -1,0 +1,49 @@
+namespace proof
+
+/// One DER element: its tag, its length and `body`.
+priv fn der(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    let n = body.len()
+    if n < 128 { out.push_byte(n.to_u8()) } else if n < 256 {
+        out.push_byte(0x81)
+        out.push_byte(n.to_u8())
+    } else {
+        // Nothing here comes near 64 KiB.
+        assert n < 65536
+        out.push_byte(0x82)
+        out.push_byte((n >> 8).to_u8())
+        out.push_byte(n.to_u8())
+    }
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn joined(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in parts { out.push_bytes(p) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sequence(parts: Vec<Vec<u8>>) -> Vec<u8> { der(0x30, joined(parts)) }
+
+/// A string of whole bytes.
+priv fn bit_string(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0u8]
+    for i in 0..body.len() { out.push(body[i]) }
+    der(0x03, out)
+}
+
+priv fn pem(label: str, bytes: [u8]) -> str {
+    let text = std.enc.base64_str(bytes, .Standard)
+    let out: str = "-----BEGIN $label-----\n"
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + 64, text.len())
+        out.push(text[at..end])
+        out.push("\n")
+        at = end
+    }
+    out.push("-----END $label-----\n")
+    out
+}

@@ -1,0 +1,18 @@
+namespace sigillum
+
+// Review of commit e3e66bf, by an agent that did not write it (rules B3 and B8). With `tests/review_end.py`.
+
+test "a damaged account of Let's Encrypt is damage when the copy has a good one" {
+    provide { std.sys.MemFs } {
+        for folder in ["/copy", "/data"] {
+            std.sys.Fs.make_dir_all("$folder/certificates")?
+            std.sys.Fs.make_dir_all("$folder/accounts")?
+            save(settings_file(folder), Settings { allowed: ["*.home.example"] })?
+            save(goals_file(folder), Goals {})?
+            save(account_file(folder, "x"), SavedAccount { directory: "x", key: "k" })?
+        }
+        assert !is_damaged("/data", "/copy")
+        std.sys.write_text(account_file("/data", "x"), "half")?
+        assert is_damaged("/data", "/copy")
+    }
+}

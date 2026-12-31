@@ -1,0 +1,94 @@
+namespace sigillum
+
+// Blood's `tls` package reads DER, and has no writer for certificate requests.
+
+/// One DER element: its tag, its length and `body`.
+priv fn der(tag: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(tag)
+    let n = body.len()
+    if n < 128 { out.push_byte(n.to_u8()) } else if n < 256 {
+        out.push_byte(0x81)
+        out.push_byte(n.to_u8())
+    } else {
+        // 20 names of 253 characters stay far below 64 KiB.
+        assert n < 65536
+        out.push_byte(0x82)
+        out.push_byte((n >> 8).to_u8())
+        out.push_byte((n & 255).to_u8())
+    }
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sequence(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in parts { out.push_bytes(p) }
+    der(0x30, out)
+}
+
+/// A string of whole bytes.
+priv fn bit_string(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_bytes(body)
+    der(0x03, out)
+}
+
+priv fn oid(bytes: [u8]) -> Vec<u8> { der(0x06, bytes) }
+
+priv const OID_EC: [u8; 7] = b"\x2a\x86\x48\xce\x3d\x02\x01"
+priv const OID_P256: [u8; 8] = b"\x2a\x86\x48\xce\x3d\x03\x01\x07"
+priv const OID_ECDSA_SHA256: [u8; 8] = b"\x2a\x86\x48\xce\x3d\x04\x03\x02"
+priv const OID_EXTENSIONS: [u8; 9] = b"\x2a\x86\x48\x86\xf7\x0d\x01\x09\x0e"
+priv const OID_NAMES: [u8; 3] = b"\x55\x1d\x11"
+priv const OID_AUTHORITY_KEY: [u8; 3] = b"\x55\x1d\x23"
+
+/// The part of a certificate request that is signed.
+priv fn request_info(point: [u8], names: Vec<str>) -> Vec<u8> {
+    let all: Vec<Vec<u8>> = names.map { n => der(0x82, std.bytes.of_str(n)) }
+    let extension = sequence([oid(OID_NAMES), der(0x04, sequence(all))])
+    let attributes = der(0xa0, sequence([oid(OID_EXTENSIONS), der(0x31, sequence([extension]))]))
+    let public = sequence([sequence([oid(OID_EC), oid(OID_P256)]), bit_string(point)])
+    sequence([der(0x02, [0u8]), sequence([]), public, attributes])
+}
+
+/// The two numbers of an ECDSA signature as 64 bytes, as ACME wants them.
+priv fn raw_signature(signature: [u8]) -> Vec<u8> fails { tls.BadDer } {
+    let outer = tls.DerReader.new(signature)
+    let inner = outer.enter(outer.expect(signature, 0x30)?)?
+    let out: Vec<u8> = []
+    for _ in 0..2 {
+        let n = part_of(signature, tls.der_uint(signature, inner.expect(signature, 0x02)?)?)
+        if n.len() > 32 { fail tls.BadDer { at: 0 } }
+        for _ in n.len()..32 { out.push(0) }
+        for b in n { out.push(b) }
+    }
+    out
+}
+
+priv fn part_of(src: [u8], at: std.bytes.Span) -> Vec<u8> { std.slice.to_vec(src[at.off.to_u64()..(at.off + at.len).to_u64()]) }
+
+/// The name of a certificate in renewal advice (RFC 9773): which key signed it, and its number.
+fn advice_name(cert: [u8]) -> str fails { tls.BadDer } {
+    let file = tls.DerReader.new(cert)
+    let whole = file.enter(file.expect(cert, 0x30)?)?
+    let body = whole.enter(whole.expect(cert, 0x30)?)?
+    let _ = body.expect(cert, 0xa0)?
+    let number = part_of(cert, body.expect(cert, 0x02)?.body)
+    while !body.done() {
+        let item = body.next(cert)?
+        if item.tag != 0xa3 { continue }
+        let outer = body.enter(item)?
+        let list = outer.enter(outer.expect(cert, 0x30)?)?
+        while !list.done() {
+            let one = list.enter(list.expect(cert, 0x30)?)?
+            if part_of(cert, one.expect(cert, 0x06)?.body).view_of() != OID_AUTHORITY_KEY[..] { continue }
+            if one.peek(cert) == .Some(0x01) { let _ = one.next(cert)? }
+            let value = one.over(one.expect(cert, 0x04)?.body)?
+            let inner = value.enter(value.expect(cert, 0x30)?)?
+            return "${b64url(part_of(cert, inner.expect(cert, 0x80)?.body))}.${b64url(number)}"
+        }
+    }
+    fail tls.BadDer { at: 0 }
+}

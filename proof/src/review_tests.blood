@@ -1,0 +1,18 @@
+namespace proof
+
+// By the second agent. One number in 256 starts with a zero byte, so the few messages to Pebble rarely show it.
+test "short and long numbers become exactly 32 bytes each" {
+    let short = raw_signature([0x30u8, 6, 2, 1, 5, 2, 1, 7])?
+    assert short.len() == 64 && short[31] == 5 && short[63] == 7 && short[0] == 0 && short[32] == 0
+    // 33 bytes: a zero in front, because the highest bit is set.
+    let long = sequence([der(0x02, joined([[0u8], Vec.filled<u8>(32, 0xff)])), der(0x02, Vec.filled<u8>(31, 0x11))])
+    let out = raw_signature(long)?
+    assert out.len() == 64 && out[0] == 0xff && out[31] == 0xff && out[32] == 0 && out[33] == 0x11
+}
+
+test "a length of 127, 128, 255 or 256 bytes is written the shortest way" {
+    assert der(0x04, Vec.filled<u8>(127, 0)).slice(0, 2) == [4u8, 127]
+    assert der(0x04, Vec.filled<u8>(128, 0)).slice(0, 3) == [4u8, 0x81, 128]
+    assert der(0x04, Vec.filled<u8>(255, 0)).slice(0, 3) == [4u8, 0x81, 255]
+    assert der(0x04, Vec.filled<u8>(256, 0)).slice(0, 4) == [4u8, 0x82, 1, 0]
+}

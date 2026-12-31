@@ -1,0 +1,66 @@
+namespace sigillum
+
+// Whether a certificate may exist for a name is decided only in this file.
+
+/// The most names one certificate can have here. Let's Encrypt takes 100.
+const MAX_NAMES: u64 = 20
+
+/// Whether `name` can stand in a certificate: lower case, at least two parts, and with `*.` only at
+/// the start. `has_parts` is from Nekyia, src/names.blood, commit 74db12c.
+fn is_name(name: str) -> bool {
+    let rest = base_name(name)
+    // The name of its DNS record is 16 characters longer.
+    has_parts(rest, 63) && rest.len() <= 237 && rest.contains(".") && !is_number(rest[last_dot(rest)..])
+}
+
+/// Whether `rest` has parts of at most `most` letters, digits and `-`, with dots between them.
+priv fn has_parts(rest: str, most: u64) -> bool {
+    if rest.len() == 0 || rest.len() > 253 { return false }
+    let start: u64 = 0
+    for i in 0..rest.len() + 1 {
+        if i < rest.len() && rest.byte(i) != '.' {
+            let c = rest.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+            continue
+        }
+        if i == start || i - start > most || rest.byte(start) == '-' || rest.byte(i - 1) == '-' { return false }
+        start = i + 1
+    }
+    true
+}
+
+/// Where the last part of a name with a dot starts.
+priv fn last_dot(name: str) -> u64 {
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) != '.' { at -= 1 }
+    at
+}
+
+/// An address such as 192.168.1.5 is not a name.
+priv fn is_number(part: str) -> bool {
+    for b in std.bytes.of_str(part) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// The name without `*.`. That is the name whose DNS proves it.
+fn base_name(name: str) -> str { if name.starts_with("*.") { name[2..].clone() } else { name.clone() } }
+
+/// Whether the owner's `allowed` covers `name`. `*` stands for exactly one part, so
+/// `*.home.example` covers `photos.home.example` and itself, and neither `home.example` nor
+/// `a.b.home.example`.
+fn covers(allowed: str, name: str) -> bool {
+    if allowed == name { return true }
+    if !allowed.starts_with("*.") || name.starts_with("*.") { return false }
+    let dot = name.find(".") catch { std.NotFound { .. } => return false }
+    dot > 0 && name[dot..] == allowed[1..]
+}
+
+/// The first of `names` that the owner has not allowed.
+fn not_allowed(allowed: Vec<str>, names: Vec<str>) -> Option<str> {
+    for n in names { if !is_name(n) || !allowed.any({ a => covers(a, n) }) { return .Some(n.clone()) } }
+    .None
+}
+
+/// The word that stands for a certificate in folders: its first name, with `_` for `*`. No host name
+/// has a `_`, so two names never get the same word.
+fn folder_of(name: str) -> str { if name.starts_with("*") { "_${name[1..]}" } else { name.clone() } }

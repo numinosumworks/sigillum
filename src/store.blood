@@ -1,0 +1,47 @@
+namespace sigillum
+
+/// Only the user of Sigillum can read these files.
+const PRIVATE_MODE: u32 = 0o600
+
+/// Writes a file that only this user can read, also while it is written, and that survives power
+/// loss. A crash leaves the old file or the new one. From Nekyia, src/manage.blood, commit 74db12c.
+fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let part = "$path.part"
+    if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
+    {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, PRIVATE_MODE)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.rename(part, path)?
+    flush_folder(std.path.parent(path) ?? ".")?
+}
+
+/// Makes the names in the folder `path` survive power loss. From Nekyia, src/changes.blood, commit 74db12c.
+fn flush_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+fn remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    std.sys.Fs.remove(path)?
+    flush_folder(std.path.parent(path) ?? ".")?
+}
+
+fn unwritable(path: str) -> Trouble { Trouble { code: "DATA_UNREADABLE", cause: "Cannot read or change $path" } }
+
+/// Saves a value as JSON in the data folder.
+fn save<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { Trouble } { write_private(path, std.json.encode(value)) catch { std.sys.IoError { path: at, .. } => fail unwritable(at) } }
+
+/// Reads a value from the data folder, or `.None` when there is no such file.
+fn load<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fails { Trouble } {
+    try { .Some(std.json.decode<T>(std.sys.Fs.read_text(path)?)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => fail unwritable(path),
+    }
+}
+
+fn forget(path: str) needs { std.sys.Fs } fails { Trouble } { remove_file(path) catch { std.sys.IoError { path: at, .. } => fail unwritable(at) } }

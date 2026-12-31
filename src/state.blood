@@ -1,0 +1,201 @@
+namespace sigillum
+
+// What Sigillum keeps in its data folder. Every file can be read by its own user only.
+
+/// A folder that gets every certificate, readable for one group.
+@derive(std.Json, std.Eq)
+pub struct Delivery { folder: str, group: str }
+
+/// What the owner chose.
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct Settings {
+    allowed: Vec<str> = [],
+    /// Whether new certificates are real ones.
+    live: bool = false,
+    folders: Vec<Delivery> = [],
+    /// When the DNS key was given, or 0.
+    key_time: i64 = 0,
+    /// When somebody last asked for a repair.
+    repair_time: i64 = 0,
+}
+
+/// A certificate that somebody asked for.
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct Goal {
+    id: str,
+    names: Vec<str>,
+    renew: bool = true,
+    /// Which folder `sigillum-NUMBER` it has at programs. No two certificates have the same.
+    number: u64 = 1,
+}
+
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct Goals {
+    goals: Vec<Goal> = [],
+    /// The number that was given last. The next certificate gets another one, because a request that was
+    /// taken back can still be under way with this one.
+    last: u64 = 0,
+}
+
+/// A certificate with its key, in one file, so that they always belong together.
+@derive(std.Json)
+pub struct Stored {
+    chain: str,
+    key: str,
+    names: Vec<str>,
+    not_before: i64,
+    not_after: i64,
+    /// When Sigillum got it.
+    got: i64,
+    real: bool,
+    directory: str,
+    number: u64 = 1,
+    /// The checksum of everything above.
+    sum: str = "",
+}
+
+/// How it goes with getting or renewing one certificate.
+@derive(std.Json)
+pub struct Course {
+    /// Why the last attempt failed, or `.None` when it worked.
+    trouble: Option<Trouble> = .None,
+    time: i64 = 0,
+    failures: u64 = 0,
+    next: i64 = 0,
+    /// What was wanted then. When something else is wanted, nothing has to wait.
+    wanted: str = "",
+    /// Attempts that began and did not end, because the program stopped.
+    begun: u64 = 0,
+    advice: Option<Advice> = .None,
+    /// When to ask for advice again.
+    ask: i64 = 0,
+    /// Whether the stored certificate is a real one, for when it is damaged. `.None` when that is not known.
+    is_real: Option<bool> = .None,
+}
+
+/// What the data folder has instead of a certificate.
+@derive(std.Eq, Copy)
+pub enum NoCertificate { Missing, Damaged }
+
+fn settings_file(data: str) -> str { "$data/settings.json" }
+
+fn goals_file(data: str) -> str { "$data/goals.json" }
+
+fn key_file(data: str) -> str { "$data/dns-key" }
+
+fn stored_file(data: str, id: str) -> str { "$data/certificates/$id.json" }
+
+fn course_file(data: str, id: str) -> str { "$data/courses/$id.json" }
+
+fn read_settings(data: str) -> Settings needs { std.sys.Fs } fails { Trouble } { load<Settings>(settings_file(data))? ?? Settings {} }
+
+fn read_goals(data: str) -> Vec<Goal> needs { std.sys.Fs } fails { Trouble } { (load<Goals>(goals_file(data))? ?? Goals {}).goals.clone() }
+
+fn last_number(data: str) -> u64 needs { std.sys.Fs } fails { Trouble } { (load<Goals>(goals_file(data))? ?? Goals {}).last }
+
+/// The DNS key, or empty when the owner has not given one.
+fn read_dns_key(data: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let path = key_file(data)
+    try {
+        if !std.sys.Fs.exists(path)? { return "" }
+        std.sys.Fs.read_text(path)?.trim()
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail unwritable(path) }
+}
+
+priv fn sum_of(s: Stored) -> str { sha256_hex(std.json.encode(Stored { sum: "", ..s.clone() })) }
+
+fn save_stored(data: str, id: str, move s: Stored) needs { std.sys.Fs } fails { Trouble } {
+    s.sum = sum_of(s)
+    save(stored_file(data, id), s)?
+}
+
+fn read_stored(data: str, id: str) -> Stored needs { std.sys.Fs } fails { NoCertificate } {
+    let found = load<Stored>(stored_file(data, id)) catch { Trouble { .. } => fail .Damaged }
+    let .Some(s) = found else { fail .Missing }
+    if s.sum != sum_of(s) { fail .Damaged }
+    s.clone()
+}
+
+/// The certificates in the data folder, also those that nobody renews any more.
+fn stored_ids(data: str) -> Vec<str> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    for e in std.sys.Fs.list("$data/certificates") catch { std.sys.IoError { .. } => return [] } { if e.name.ends_with(".json") { ids.push(e.name[..e.name.len() - 5].clone()) } }
+    ids.sort()
+    ids
+}
+
+fn read_course(data: str, id: str) -> Course needs { std.sys.Fs } {
+    // Without it, only an attempt comes earlier.
+    load<Course>(course_file(data, id)) catch { Trouble { .. } => .None } ?? Course {}
+}
+
+/// How often the same thing was repaired.
+@derive(std.Json, std.Eq)
+pub struct Repair { about: str, time: i64 }
+
+@derive(std.Json)
+struct Repairs { repairs: Vec<Repair> = [] }
+
+/// How often the same fault is repaired in an hour. The next time, it is only reported.
+const REPAIRS_AN_HOUR: u64 = 2
+
+/// One file for folders and one for certificates, because two tasks write them.
+fn repairs_file(data: str, about: str) -> str { if about.starts_with("/") { "$data/repairs-folders.json" } else { "$data/repairs-certificates.json" } }
+
+priv fn read_repairs(path: str) -> Vec<Repair> needs { std.sys.Fs, std.sys.Clock } {
+    let now = seconds_now()
+    let all = load<Repairs>(path) catch { Trouble { .. } => .None } ?? Repairs {}
+    all.repairs.filter { r => r.time > now - 3600 && r.time <= now }
+}
+
+/// `about` is the path of delivered files, or the id of a certificate.
+fn is_repair_stopped(data: str, about: str) -> bool needs { std.sys.Fs, std.sys.Clock } { read_repairs(repairs_file(data, about)).filter({ r => r.about == about }).len() >= REPAIRS_AN_HOUR }
+
+fn note_repair(data: str, about: str) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let path = repairs_file(data, about)
+    let all = read_repairs(path)
+    all.push(Repair { about: about.clone(), time: seconds_now() })
+    save(path, Repairs { repairs: all })?
+}
+
+/// A certificate that the owner declared invalid. It stays here, so that it is never used again.
+@derive(std.Json, std.Eq)
+pub struct Revocation {
+    id: str,
+    directory: str,
+    chain: str,
+    /// Whether Let's Encrypt knows it.
+    told: bool = false,
+}
+
+@derive(std.Json)
+struct Revocations { all: Vec<Revocation> = [] }
+
+fn revocations_file(data: str) -> str { "$data/revocations.json" }
+
+/// What Let's Encrypt knows, in a file of its own, because the task that tells it must not write the
+/// file above while the owner adds something to it.
+@derive(std.Json)
+struct ToldList { chains: Vec<str> = [] }
+
+priv fn told_file(data: str) -> str { "$data/told.json" }
+
+fn note_told(data: str, r: Revocation) needs { std.sys.Fs } fails { Trouble } {
+    let chains = (load<ToldList>(told_file(data))? ?? ToldList {}).chains.clone()
+    chains.push(sha256_hex(std.bytes.of_str(r.chain)))
+    // `revoke` keeps 100.
+    if chains.len() > 200 { chains = chains.slice(chains.len() - 200, chains.len()) }
+    save(told_file(data), ToldList { chains })?
+}
+
+fn read_revocations(data: str) -> Vec<Revocation> needs { std.sys.Fs } fails { Trouble } {
+    let all = (load<Revocations>(revocations_file(data))? ?? Revocations {}).all.clone()
+    let told = (load<ToldList>(told_file(data))? ?? ToldList {}).chains.clone()
+    for r in mut all { if told.contains(sha256_hex(std.bytes.of_str(r.chain))) { r.told = true } }
+    all
+}
+
+fn is_revoked(data: str, s: Stored) -> bool needs { std.sys.Fs } fails { Trouble } { read_revocations(data)?.any { r => r.chain == s.chain } }

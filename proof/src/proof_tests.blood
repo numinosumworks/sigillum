@@ -1,0 +1,12 @@
+namespace proof
+
+test "lengths are written as DER wants them" {
+    assert der(0x04, [1u8, 2]) == [4u8, 2, 1, 2]
+    assert der(0x04, Vec.filled<u8>(200, 0)).slice(0, 3) == [4u8, 0x81, 200]
+    assert der(0x04, Vec.filled<u8>(300, 0)).slice(0, 4) == [4u8, 0x82, 1, 44]
+}
+
+test "nothing can break out of the quotes in the input of curl" {
+    assert is_safe("https://127.0.0.1:14000/dir")
+    assert !is_safe("https://x/\"\noutput = \"/etc/passwd") && !is_safe("a\\b") && !is_safe("a\nb")
+}

@@ -1,0 +1,396 @@
+namespace sigillum
+
+// The engine for changes, the stop and the limit are from Nekyia, src/manage.blood, commit 74db12c,
+// which has them from Tinctura.
+
+/// Who asked, as the system reports it.
+@derive(std.Eq)
+pub struct Caller { uid: u32, user: str }
+
+/// The user with all rights, also through `sudo`. The system says who connected, so nobody can claim it.
+const ADMINISTRATOR: u32 = 0
+
+/// The user with this number. Without a name for it, the number is the name.
+fn Caller.of(uid: u32) -> Caller needs { std.sys.Fs } {
+    Caller { uid, user: user_name(std.sys.Fs.read_text("/etc/passwd") ?? "", uid) ?? "$uid" }
+}
+
+/// Reads lines such as `root:x:0:0:root:/root:/bin/sh`.
+fn user_name(users: str, uid: u32) -> Option<str> {
+    for line in users.split("\n") {
+        let fields = line.split(":")
+        if fields.len() > 2 && fields[0] != "" && fields[2] == "$uid" { return .Some(fields[0].clone()) }
+    }
+    .None
+}
+
+/// Where Sigillum lives, whom it asks, and since when it runs, on the clock that nobody can set.
+pub struct Place { data: str, services: Services, started: u64 }
+
+/// Answers the tools of agents and the commands. Every change for them goes through here.
+pub shareable service Manage {
+    fn call(who: Caller, call: ToolCall) -> str;
+}
+
+pub layer Manage.Server(place: Place): Manage needs { Web, Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let state: Shared<Mutex<ManageState>> = Shared.new_mutex<ManageState>(ManageState {})
+    defer free_manage(move state)
+
+    fn call(who: Caller, call: ToolCall) -> str { answer_call(place, state, who, call) }
+}
+
+fn answer_call(place: Place, state: Shared<Mutex<ManageState>>, who: Caller, call: ToolCall) -> str needs { Web, Log, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let data = place.data.clone()
+    match call.tool {
+        "status" => if takes_nothing(call) {
+            let left = Shared.with_mutex<ManageState, Option<u64>>(state) { mut s => (try changes_left(data, mut s)).ok().map { move found => found.0 } }
+            status_answer(place, left)
+        } else { wrong_call("status takes no arguments") },
+        "certificates" => if takes_nothing(call) { certificates_answer(data) } else { wrong_call("certificates takes no arguments") },
+        "explain" => match try read_args<ExplainArgs>(call) {
+            .Err(_) => wrong_call("explain takes about, which is a certificate or one of its names"),
+            .Ok(args) => explain_answer(place, args.about),
+        },
+        "report" => collect_answer(place, call),
+        "doctor" => match try read_args<DoctorArgs>(call) {
+            .Err(_) => wrong_call("doctor takes repair, which is true or false"),
+            .Ok(args) => if args.repair { change(data, state, who, call.confirm, "doctor --repair") { => try plan_repair(data) } } else { doctor_answer(place) },
+        },
+        "request" => match try read_args<RequestArgs>(call) {
+            .Ok(args) if !args.names.is_empty() => change(data, state, who, call.confirm, "request ${words(args.names)}") { => try plan_request(data, args.names) },
+            _ => wrong_call("request takes names, a list with at least one name"),
+        },
+        "stop" => match try read_args<StopArgs>(call) {
+            .Err(_) => wrong_call("stop takes certificate, as certificates shows it"),
+            .Ok(args) => change(data, state, who, call.confirm, "stop ${shell_word(args.certificate)}") { => try plan_stop(data, args.certificate) },
+        },
+        "undo" => if takes_nothing(call) { change(data, state, who, call.confirm, "undo") { => try plan_undo(data) } } else { wrong_call("undo takes no arguments but confirm") },
+        "pause" => if takes_nothing(call) { change(data, state, who, "", PAUSE) { => .Ok(plan_pause(data, who)) } } else { wrong_call("pause takes no arguments") },
+        "resume" => if takes_nothing(call) { change(data, state, who, "", RESUME) { => .Ok(plan_resume(data)) } } else { wrong_call("resume takes no arguments") },
+        "limit" => match try read_args<LimitArgs>(call) {
+            .Ok(args) if is_change_limit(args.changes_an_hour) => change(data, state, who, "", "$LIMIT ${args.changes_an_hour}") { => .Ok(plan_limit(data, args.changes_an_hour)) },
+            _ => wrong_call("The change limit must be a number from 1 to $MAX_CHANGES_AN_HOUR"),
+        },
+        "allow" | "disallow" => match try read_args<NameArgs>(call) {
+            .Ok(args) if is_name(args.name) => change(data, state, who, call.confirm, "${call.tool} ${shell_word(args.name)}") { => if call.tool == "allow" { try plan_allow(data, args.name) } else { try plan_disallow(data, args.name) } },
+            _ => wrong_call("${call.tool} takes a name in lower case, such as photos.home.example or *.home.example"),
+        },
+        "live" => match try read_args<LiveArgs>(call) {
+            .Err(_) => wrong_call("live takes on, which is true or false"),
+            .Ok(args) => change(data, state, who, call.confirm, if args.on { "live on" } else { "live off" }) { => try plan_live(data, args.on) },
+        },
+        "deliver" => match try read_args<DeliverArgs>(call) {
+            .Ok(args) if is_folder(args.folder) && (args.off || is_group(args.group)) => change(data, state, who, call.confirm, "deliver ${shell_word(args.folder)} ${if args.off { "--off" } else { "--group ${args.group}" }}") { => try plan_deliver(data, args) },
+            _ => wrong_call("deliver takes a folder that starts with /, and the name of a group"),
+        },
+        "revoke" => match try read_args<StopArgs>(call) {
+            .Err(_) => wrong_call("revoke takes certificate, as certificates shows it"),
+            .Ok(args) => {
+                let answer = change(data, state, who, call.confirm, "revoke ${shell_word(args.certificate)}") { => try plan_revoke(data, args.certificate) }
+                // What does not work now is tried again later, and `status` shows it.
+                if who.uid == ADMINISTRATOR { revoke_waiting(data) ?? () }
+                answer
+            }
+        },
+        "backup" => backup_answer(data, who),
+        "restore" => match try read_args<Backup>(call) {
+            .Err(_) => if who.uid == ADMINISTRATOR { wrong_call("This is not a backup of Sigillum") } else { change(data, state, who, "", "restore FILE") { => .Err(not_safe()) } },
+            .Ok(b) => change(data, state, who, call.confirm, "restore FILE") { => try plan_restore(data, b) },
+        },
+        "dns-key" => switch_key(place, state, who, call),
+        _ => failure("UNKNOWN_COMMAND", "This tool does not exist", Step { action: "status", needs: "read" }),
+    }
+}
+
+fn words(names: Vec<str>) -> str { std.text.join(names.map { n => shell_word(n) }, " ") }
+
+fn free_manage(move state: Shared<Mutex<ManageState>>) { Shared.release_mutex<ManageState>(move state) }
+
+/// For tools that take nothing.
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+struct NoArgs {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct ExplainArgs { about: str = "" }
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+struct DoctorArgs { repair: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct RequestArgs { names: Vec<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct StopArgs { certificate: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct NameArgs { name: str }
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+struct LiveArgs { on: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct DeliverArgs { folder: str, group: str = "", off: bool = false }
+
+/// `key` is empty for the preview.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct KeyArgs { key: str = "" }
+
+@derive(std.Json, Copy)
+@std.Json(deny_unknown_fields)
+struct LimitArgs { changes_an_hour: u64 }
+
+fn read_args<T: std.Json>(call: ToolCall) -> T fails { std.json.Bad } { std.json.decode<T>(if call.args == "" { "{}" } else { call.args.clone() })? }
+
+fn takes_nothing(call: ToolCall) -> bool { (try read_args<NoArgs>(call)).is_ok() }
+
+/// How many changes tools can make in an hour, until the owner sets another number.
+const CHANGES_AN_HOUR: u64 = 10
+const MAX_CHANGES_AN_HOUR: u64 = 100
+const HOUR: u64 = 3_600_000_000_000
+
+/// When the newest changes that count were made, oldest first.
+struct ManageState {
+    /// By the time of day, also from before the start. `.None` until the log was read.
+    logged: Option<Vec<i64>> = .None,
+    /// Since the start, on the clock that nobody can set.
+    running: Vec<i64> = [],
+}
+
+/// What a change will do, in the order it happens. This is what is shown, logged and compared.
+/// Without lines, it changes nothing.
+@derive(std.Json, std.JsonSchema, std.Eq)
+pub struct Effects { action: str, target: str, lines: Vec<str> }
+
+/// A file to write, or to remove when `text` is `.None`.
+@derive(std.Json, std.Eq)
+pub struct FileWrite { path: str, text: Option<str> }
+
+/// A change that is worked out and has not happened.
+/// `basis` is what it was worked out from. When that changes, the preview does not count any more.
+pub struct Plan { effects: Effects, writes: Vec<FileWrite>, basis: str = "", warnings: Vec<str> = [] }
+
+/// Why a change does not happen. `until` is when it becomes possible, if that is known.
+pub struct Refused { code: str, cause: str, until: str = "", next: Vec<Step> }
+
+/// The answer to every tool that changes something. `code`, `cause` and `until` say why it did not.
+@derive(std.Json, std.JsonSchema)
+pub struct ChangeAnswer {
+    v: u64,
+    ok: bool,
+    @std.Json(omit_empty)
+    code: str = "",
+    @std.Json(omit_empty)
+    cause: str = "",
+    @std.Json(omit_empty)
+    until: str = "",
+    changed: bool = false,
+    @std.Json(omit_empty)
+    effects: Option<Effects> = .None,
+    @std.Json(omit_empty)
+    confirm: str = "",
+    @std.Json(omit_empty)
+    warnings: Vec<str> = [],
+    @std.Json(omit_empty)
+    next: Vec<Step> = [],
+}
+
+fn refused(why: Refused) -> str { std.json.encode(ChangeAnswer { v: 1, ok: false, code: why.code.clone(), cause: why.cause.clone(), until: why.until.clone(), next: why.next.clone() }) }
+
+const PAUSE: str = "pause"
+/// Lifting the emergency stop.
+const RESUME: str = "resume"
+const LIMIT: str = "limit"
+
+/// What only the owner can do. Everything else is for agents too.
+fn is_owners(action: str) -> bool { ["allow", "disallow", "dns-key", "live", "deliver", "revoke", "restore", RESUME, LIMIT].any({ a => a == action }) }
+
+/// The only way to change something. It holds one lock from working out the effects until the result
+/// is logged. `command` is what was asked, without `--confirm`.
+fn change(data: str, state: Shared<Mutex<ManageState>>, who: Caller, confirm: str, command: str, plan: || -> Result<Plan, Refused>) -> str needs { Log, std.sys.Fs, std.sys.Clock } {
+    Shared.with_mutex<ManageState, str>(state) { mut s =>
+        try { change_locked(data, mut s, who, confirm, command, plan)? } catch { Refused { code, cause, until, next } => refused(Refused { code, cause, until, next }) }
+    }
+}
+
+fn change_locked(data: str, mut s: ManageState, who: Caller, confirm: str, command: str, plan: || -> Result<Plan, Refused>) -> str needs { Log, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    // Only the system says who asks. Anyone else gets the exact command to pass on.
+    if is_owners(until(command, " ")) && who.uid != ADMINISTRATOR { fail Refused { code: "APPROVAL_NEEDED", cause: "Only the owner can do this, as an administrator of the server", next: [Step { action: "sudo sigillum $command", needs: "owner" }] } }
+    let is_pause = command == PAUSE
+    if !is_pause && command != RESUME && read_pause(data).is_some() { fail Refused { code: "CHANGES_PAUSED", cause: PAUSED_CAUSE, next: [ask_to_lift()] } }
+    let planned = match plan() { .Ok(p) => p, .Err(why) => fail why }
+    let effects = planned.effects.clone()
+    if effects.lines.is_empty() { return std.json.encode(ChangeAnswer { v: 1, ok: true, warnings: planned.warnings.clone() }) }
+    if !(is_pause || effects.action == RESUME || effects.action == LIMIT) {
+        // The files belong to it too, so that the same words cannot stand for another change.
+        let expected = sha256_hex("${std.json.encode(effects)}${planned.basis}")[..16].clone()
+        let again: Vec<Step> = [Step { action: "$command --confirm $expected", needs: if is_owners(effects.action) { "owner" } else { "operate" } }]
+        if confirm == "" { return std.json.encode(ChangeAnswer { v: 1, ok: true, effects: .Some(effects), confirm: expected, warnings: planned.warnings.clone(), next: again }) }
+        if confirm != expected { return std.json.encode(ChangeAnswer { v: 1, ok: false, code: "PREVIEW_OUTDATED", cause: "The effects are not those of the preview that was confirmed, so nothing was changed", effects: .Some(effects), confirm: expected, warnings: planned.warnings.clone(), next: again }) }
+    }
+    let has_limit = !is_pause && !is_owners(effects.action)
+    if has_limit {
+        let (left, until) = try { changes_left(data, mut s)? } catch { std.sys.IoError { .. } => fail not_safe() }
+        if left == 0 {
+            let time = std.time.format_rfc3339(until)
+            fail Refused { code: "CHANGE_LIMIT_REACHED", cause: "At most ${change_limit(data)} changes can be made in an hour", until: time, next: [Step { action: "wait until $time", needs: "operate" }] }
+        }
+    }
+    let now = std.sys.Clock.wall()
+    let line = Change { user: who.user.clone(), via: VIA_SOCKET, action: effects.action.clone(), target: effects.target.clone(), lines: effects.lines.clone() }
+    let is_logged = log_change(line.clone())
+    // A stop that fails on a full disk is worse than a line missing in the log.
+    if !is_logged && !is_pause { fail not_safe() }
+    if has_limit {
+        let logged: Vec<i64> = s.logged.clone() ?? []
+        remember_time(mut logged, now.ns)
+        s.logged = .Some(logged)
+        remember_time(mut s.running, std.sys.Clock.now().to_i64())
+    }
+    let done = try write_files(data, planned.writes)
+    line.lines = []
+    line.result = if done is .Err(why) { "failed: ${why.cause}" } else { "done" }
+    // The change is made, so it is too late to refuse it.
+    if !log_change(line) { is_logged = false }
+    if done is .Err(why) { fail Refused { code: why.code.clone(), cause: why.cause.clone(), next: why.next.clone() } }
+    let warnings = planned.warnings.clone()
+    if !is_logged { warnings.push("This could not be logged, because changes.log cannot be written") }
+    std.json.encode(ChangeAnswer { v: 1, ok: true, changed: true, effects: .Some(effects.clone()), warnings, next: if is_undoable(effects.action) { [Step { action: "undo", needs: "operate" }] } else { [] } })
+}
+
+/// Writes all files, or puts back what was there when one of them fails.
+fn write_files(data: str, writes: Vec<FileWrite>) needs { std.sys.Fs } fails { Refused } {
+    let before: Vec<FileWrite> = []
+    for w in writes {
+        let old: Option<str> = try std.sys.Fs.read_text(w.path)
+        try { write_one(w)? } catch { std.sys.IoError { path, .. } => {
+            // An emergency stop works on a full disk too: an empty file counts as one.
+            if w.path == "$data/paused.json" && w.text.is_some() && read_pause(data).is_some() { return }
+            for b in before { write_one(b) ?? () }
+            fail cannot_change(path)
+        } }
+        before.push(FileWrite { path: w.path.clone(), text: old })
+    }
+}
+
+fn write_one(w: FileWrite) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.text is .Some(text) {
+        try { write_private(w.path, text)? } catch {
+            std.sys.IoError { kind, path } => {
+                if w.path.ends_with("/paused.json") { std.sys.Fs.close_quiet(std.sys.Fs.open(w.path, .ReadWriteCreate)?) }
+                fail std.sys.IoError { kind, path }
+            }
+        }
+    } else if std.sys.Fs.exists(w.path)? {
+        std.sys.Fs.remove(w.path)?
+        flush_folder(std.path.parent(w.path) ?? ".")?
+    }
+}
+
+fn not_safe() -> Refused {
+    Refused { code: "CHANGES_NOT_SAFE", cause: "The log of changes cannot be read or written, so nothing was changed", next: [Step { action: "doctor", needs: "read" }, Step { action: "tell the owner to check the data folder and the free space", needs: "owner" }] }
+}
+
+fn cannot_change(path: str) -> Refused { Refused { code: "DATA_UNREADABLE", cause: "Cannot read or change $path, so nothing was changed", next: [Step { action: "check the data folder", needs: "owner" }] } }
+
+const VIA_SOCKET: str = "socket"
+
+fn remember_time(mut times: Vec<i64>, at: i64) {
+    times.push(at)
+    if times.len() > MAX_CHANGES_AN_HOUR { times = times.slice(1, times.len()) }
+}
+
+/// How many changes are left this hour, and when the next one is possible. The log knows the changes
+/// from before a restart, and the other clock cannot be set. The stricter one counts.
+fn changes_left(root: str, mut s: ManageState) -> (u64, std.time.Timestamp) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Only `change` adds lines that count, so reading them once is enough.
+    let logged = if s.logged is .Some(times) { times.clone() } else { logged_changes(root)? }
+    s.logged = .Some(logged.clone())
+    let wall = std.sys.Clock.wall().ns
+    let limit = change_limit(root)
+    let (by_log, log_wait) = in_last_hour(logged, wall, limit)
+    let (by_clock, clock_wait) = in_last_hour(s.running, std.sys.Clock.now().to_i64(), limit)
+    let used = std.num.max(by_log, by_clock)
+    let wait = std.num.min(std.num.max(log_wait, clock_wait), HOUR.to_i64())
+    (if used < limit { limit - used } else { 0 }, std.time.Timestamp { ns: wall + wait })
+}
+
+/// How many of these times are less than an hour ago, and how long it takes until another change
+/// fits. A time up to an hour in the future counts too. A later one means that the clock was wrong.
+fn in_last_hour(times: [i64], now: i64, limit: u64) -> (u64, i64) {
+    let recent: Vec<i64> = []
+    for t in times { if t > now - HOUR.to_i64() && t <= now + HOUR.to_i64() { recent.push(t) } }
+    recent.sort()
+    if recent.len() < limit { return (recent.len(), 0) }
+    (recent.len(), recent[recent.len() - limit] - now + HOUR.to_i64())
+}
+
+/// When the newest changes that count were logged. Each has a line without a result.
+fn logged_changes(root: str) -> Vec<i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let times: Vec<i64> = []
+    each_line("$root/changes.log") { line =>
+        // A line that was cut off belongs to a change that never happened.
+        let read: Option<Change> = try std.json.decode<Change>(line)
+        if read is .Some(c) { if c.via == VIA_SOCKET && c.action != PAUSE && !is_owners(c.action) && c.result == "" { remember_time(mut times, when(c.time)) } }
+    }?
+    times
+}
+
+const PAUSED_CAUSE: str = "The emergency stop is on, so nothing can be requested or changed. Certificates that exist are still renewed"
+
+fn ask_to_lift() -> Step { Step { action: "sudo sigillum resume", needs: "owner" } }
+
+fn plan_pause(data: str, who: Caller) -> Plan needs { std.sys.Fs, std.sys.Clock } {
+    let is_on = read_pause(data).is_some()
+    Plan {
+        effects: Effects { action: PAUSE, target: "changes", lines: if is_on { [] } else { ["No requests and no other changes until the owner lifts this with sudo sigillum resume", "Certificates that exist are still renewed"] } },
+        writes: [FileWrite { path: "$data/paused.json", text: .Some(std.json.encode(Pause { time: std.time.format_rfc3339(std.sys.Clock.wall()), user: who.user.clone() })) }],
+    }
+}
+
+fn plan_resume(data: str) -> Plan needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    if read_pause(data) is .Some(p) {
+        lines.push("The emergency stop ends${if p.time == "" { ", and its file could not be read" } else { ", which ${p.user} switched on at ${p.time}" }}")
+        lines.push("Requests and other changes are possible again")
+    }
+    Plan { effects: Effects { action: RESUME, target: "changes", lines }, writes: [FileWrite { path: "$data/paused.json", text: .None }] }
+}
+
+const CHANGE_LIMIT_FILE: str = "change-limit.json"
+
+/// What the owner chose with `limit`.
+@derive(std.Json, Copy)
+struct ChangeLimit { changes_an_hour: u64 }
+
+fn is_change_limit(limit: u64) -> bool { limit >= 1 && limit <= MAX_CHANGES_AN_HOUR }
+
+/// The change limit, or `.None` when its file cannot be read.
+fn read_change_limit(root: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        let limit = std.json.decode<ChangeLimit>(std.sys.Fs.read_text("$root/$CHANGE_LIMIT_FILE")?)?.changes_an_hour
+        if is_change_limit(limit) { .Some(limit) } else { .None }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Some(CHANGES_AN_HOUR),
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None,
+    }
+}
+
+fn change_limit(root: str) -> u64 needs { std.sys.Fs } { read_change_limit(root) ?? CHANGES_AN_HOUR }
+
+fn plan_limit(data: str, wanted: u64) -> Plan needs { std.sys.Fs } {
+    let now = read_change_limit(data)
+    let before: str = if now is .Some(limit) { "$limit" } else { "$CHANGES_AN_HOUR, because $CHANGE_LIMIT_FILE could not be read" }
+    Plan {
+        effects: Effects { action: LIMIT, target: "changes", lines: if now == .Some(wanted) { [] } else { ["Tools can make $wanted changes in an hour. Before, it was $before"] } },
+        writes: [FileWrite { path: "$data/$CHANGE_LIMIT_FILE", text: .Some(std.json.encode(ChangeLimit { changes_an_hour: wanted })) }],
+    }
+}

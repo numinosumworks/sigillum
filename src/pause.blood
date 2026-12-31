@@ -1,0 +1,15 @@
+namespace sigillum
+
+// From Nekyia, src/manage.blood, commit 74db12c.
+
+/// The emergency stop, from `<data>/paused.json`. It is on while that file exists.
+@derive(std.Json)
+struct Pause { time: str, user: str }
+
+/// Whether the emergency stop is on. A file that cannot be read counts too, with empty fields.
+fn read_pause(root: str) -> Option<Pause> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists("$root/paused.json")? { return .None }
+        .Some(std.json.decode<Pause>(std.sys.Fs.read_text("$root/paused.json")?)?)
+    } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .Some(Pause { time: "", user: "" }) }
+}

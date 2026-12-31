@@ -1,0 +1,63 @@
+namespace sigillum.drive
+
+/// A program for tests only. `drive get DATA SERVICES real|test NAME...` asks for one certificate
+/// with the code of Sigillum. The DNS key comes in through its input. `drive samples FOLDER COUNT`
+/// writes keys, requests, messages and signatures. `drive advice DATA SERVICES FILE` shows the advice.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let args = std.os.args()
+    try {
+        if args.len() == 3 && args[0] == "samples" {
+            samples(args[1], std.num.parse_u64(args[2])?)?
+            return 0
+        }
+        if args.len() < 4 { return 2 }
+        let services = sigillum.read_services(args[2])?
+        provide { sigillum.Web.Curl(args[1].clone(), services.ca.clone(), 0) } {
+            if args[0] == "advice" {
+                let ders = tls.cfg_chain_pem(std.sys.Fs.read(args[3])?)?
+                let advice = sigillum.ask_advice(services.letsencrypt, ders[0])?
+                std.sys.Stdio.write_out("${std.json.encode(advice)}\n")?
+                return 0
+            }
+            get(args[1], services, args[3] == "real", args.slice(4, args.len()))?
+        }
+        0
+    } catch {
+        sigillum.Trouble { code, cause, .. } => stop("$code: $cause"),
+        sigillum.ServicesFault { why } => stop(why),
+        std.sys.IoError { path, .. } => stop("cannot use $path"),
+        sigillum.KeyFault { .. } => stop("a key cannot be made"),
+        std.Malformed { .. } | std.Overflow { .. } => stop("wrong number"),
+        std.os.Errno { .. } => stop("no random numbers"),
+        e => stop("damaged certificate: $e"),
+    }
+}
+
+fn stop(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+fn get(data: str, services: sigillum.Services, real: bool, names: Vec<str>) needs { sigillum.Web, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sigillum.Trouble, std.sys.IoError, std.Malformed } {
+    for f in ["accounts", "orders"] { std.sys.Fs.make_dir_all("$data/$f")? }
+    let key = std.sys.Stdio.read_all_bytes(1000)?.to_str()?.trim()
+    let c = sigillum.Cloudflare { address: services.cloudflare.clone(), public_dns: services.public_dns.clone(), key }
+    sigillum.clean_dns(data, c)?
+    let id = sigillum.folder_of(names[0])
+    let wish = sigillum.Wish { id: id.clone(), names: names.clone(), allowed: names.clone(), directory: if real { services.letsencrypt.clone() } else { services.letsencrypt_test.clone() }, real }
+    let made = sigillum.get_certificate(data, c, wish) { => .Ok(()) }?
+    std.sys.write_text("$data/fullchain.pem", made.chain)?
+    std.sys.write_text("$data/privkey.pem", made.key)?
+    sigillum.forget_order(data, id)?
+}
+
+fn samples(folder: str, count: u64) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, sigillum.KeyFault } {
+    for i in 0..count {
+        let k = sigillum.make_key()?
+        let message = std.sys.Random.bytes(1 + i % 300)?
+        std.sys.write_text("$folder/$i.key", sigillum.key_pem(k)?)?
+        std.sys.Fs.write("$folder/$i.csr", sigillum.certificate_request(k, ["*.home$i.example", "home$i.example"])?)?
+        std.sys.Fs.write("$folder/$i.sig", sigillum.sign(k, message)?)?
+        std.sys.Fs.write("$folder/$i.message", message)?
+    }
+}

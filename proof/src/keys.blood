@@ -1,0 +1,68 @@
+namespace proof
+
+/// A P-256 key: the secret number and the public point.
+pub struct Key { d: [u8; 32], point: Vec<u8> }
+
+// Object identifiers, with their tag and length.
+const OID_EC: [u8; 9] = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01"
+const OID_P256: [u8; 10] = b"\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+const OID_ECDSA_SHA256: [u8; 10] = b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"
+const OID_EXTENSIONS: [u8; 11] = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x09\x0e"
+const OID_NAMES: [u8; 5] = b"\x06\x03\x55\x1d\x11"
+
+priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(32)?
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+pub fn make_key() -> Key needs { std.sys.Random } fails { std.os.Errno } {
+    let d = random32()?
+    while !tls.p256_scalar_valid(d) { d = random32()? }
+    let point = std.bytes.Bytes.new()
+    tls.p256_public(d, mut point)
+    Key { d, point: std.bytes.Bytes.into_vec(move point) }
+}
+
+/// The private key as PKCS#8.
+pub fn key_pem(k: Key) -> str {
+    let inner = sequence([der(0x02, [1u8]), der(0x04, k.d), der(0xa1, bit_string(k.point))])
+    pem("PRIVATE KEY", sequence([der(0x02, [0u8]), algorithm(), der(0x04, inner)]))
+}
+
+/// An ECDSA signature with SHA-256, as DER.
+pub fn sign(k: Key, message: [u8]) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno, tls.BadSignature, tls.ServerConfigError } {
+    let key = tls.ServerKey.p256(k.d)?
+    defer tls.ServerKey.wipe(move key)
+    key.sign_seeded(message, random32()?)?
+}
+
+/// A certificate request for these names, as DER.
+pub fn request(k: Key, names: Vec<str>) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno, tls.BadSignature, tls.ServerConfigError } {
+    let all: Vec<Vec<u8>> = names.map { n => der(0x82, std.bytes.of_str(n)) }
+    let extension = sequence([oid(OID_NAMES), der(0x04, sequence(all))])
+    let attributes = der(0xa0, sequence([oid(OID_EXTENSIONS), der(0x31, sequence([extension]))]))
+    let public = sequence([algorithm(), bit_string(k.point)])
+    let info = sequence([der(0x02, [0u8]), sequence([]), public, attributes])
+    let signature = sign(k, info)?
+    sequence([info, sequence([oid(OID_ECDSA_SHA256)]), bit_string(signature)])
+}
+
+/// The two numbers of a DER signature as 64 bytes, as JWS wants them.
+pub fn raw_signature(signature: [u8]) -> Vec<u8> fails { tls.BadDer } {
+    let outer = tls.DerReader.new(signature)
+    let inner = outer.enter(outer.expect(signature, 0x30)?)?
+    let out: Vec<u8> = []
+    for _ in 0..2 {
+        let at = tls.der_uint(signature, inner.expect(signature, 0x02)?)?
+        let n = signature[at.off.to_u64()..(at.off + at.len).to_u64()]
+        for _ in n.len()..32 { out.push(0) }
+        for i in 0..n.len() { out.push(n[i]) }
+    }
+    out
+}
+
+priv fn oid(bytes: [u8]) -> Vec<u8> { std.slice.to_vec(bytes) }
+
+priv fn algorithm() -> Vec<u8> { sequence([oid(OID_EC), oid(OID_P256)]) }

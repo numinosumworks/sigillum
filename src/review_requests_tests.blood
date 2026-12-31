@@ -1,0 +1,28 @@
+namespace sigillum
+
+// Tests by the second agent for steps 2 and 3 (B3). The program: tests/review_requests.py.
+
+const NEW_ZONE: str = "11111111111111111111111111111111"
+
+/// A Cloudflare whose key sees only the domain new.example.
+layer OnlyNew: Web {
+    fn send(ask: Ask) -> Reply fails { Trouble } {
+        let good = "{\"success\":true,\"errors\":[],\"result\":[]}"
+        if ask.url.contains("/zones?name=new.example") { return Reply { status: 200, body: "{\"success\":true,\"result\":[{\"id\":\"$NEW_ZONE\",\"name\":\"new.example\"}]}" } }
+        if ask.url.contains("/zones/$NEW_ZONE/") { return Reply { status: 200, body: good } }
+        Reply { status: 403, body: "{\"success\":false,\"errors\":[{\"code\":10000,\"message\":\"Authentication error\"}]}" }
+    }
+}
+
+test "6 names around an allowed wildcard are refused" {
+    let allowed: Vec<str> = ["*.home.example"]
+    for bad in ["home.example", "a.b.home.example", "*.a.home.example", "evilhome.example", "a.home.example.evil.example", "a.home.example\n", "a.home.example\nevil.example", "\n.home.example", "*.home.example.", "*.*.home.example", "A.home.example", "a.home.example\0", "**.home.example", " .home.example", ".home.example", "*.HOME.example"] { assert not_allowed(allowed, [bad.clone()]) == .Some(bad.clone()) }
+}
+
+test "code: a new DNS key is taken while an old domain still has a record on the list" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed, OnlyNew } {
+        std.sys.Fs.make_dir_all("/data")?
+        save(made_file("/data"), MadeRecords { records: [MadeRecord { zone: "00000000000000000000000000000000", name: "_acme-challenge.old.example", value: "sigillum-test-1", time: 0 }] })?
+        try_dns_key("/data", Cloudflare { address: "https://cloudflare.example", public_dns: "https://dns.example", key: "x" }, "new.example") catch { Trouble { code, cause, .. } => assert "$code: $cause" == "" }
+    }
+}

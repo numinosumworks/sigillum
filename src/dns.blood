@@ -1,0 +1,199 @@
+namespace sigillum
+
+// The proof that a name is yours: a short-lived record in its DNS at Cloudflare. Another kind of
+// proof can take the place of this file.
+
+/// The key for the DNS of the owner, and where to use it.
+pub struct Cloudflare { address: str, public_dns: str, key: str }
+
+/// A record that Sigillum made, or was about to make. It is saved before Cloudflare is asked, so that
+/// a crash never leaves a record that nobody knows. `gone` is when Cloudflare first showed no such
+/// record, or 0.
+@derive(std.Json, std.Eq)
+pub struct MadeRecord { zone: str, name: str, value: str, time: i64, gone: i64 = 0 }
+
+@derive(std.Json)
+priv struct MadeRecords { records: Vec<MadeRecord> = [] }
+
+@derive(std.Json)
+priv struct Zone { id: str, name: str }
+
+@derive(std.Json)
+priv struct ZoneList { result: Vec<Zone> = [] }
+
+@derive(std.Json)
+priv struct DnsRecord {
+    id: str,
+    name: str,
+    @std.Json(rename: "type")
+    kind: str,
+    content: str = "",
+}
+
+@derive(std.Json)
+priv struct DnsRecordList { result: Vec<DnsRecord> = [] }
+
+@derive(std.Json)
+priv struct ApiError { code: i64 = 0, message: str = "" }
+
+@derive(std.Json)
+priv struct ApiState { success: bool, errors: Vec<ApiError> = [] }
+
+@derive(std.Json)
+priv struct DnsAnswer {
+    @std.Json(rename: "type")
+    kind: u64 = 0,
+    data: str = "",
+}
+
+@derive(std.Json)
+priv struct DnsReply { Answer: Vec<DnsAnswer> = [] }
+
+/// Every record that Sigillum makes or removes has a name that starts with this.
+const RECORD_START: str = "_acme-challenge."
+/// How long Sigillum waits until a record is visible.
+const VISIBLE_SECONDS: u64 = 600
+
+priv fn made_file(data: str) -> str { "$data/dns-records.json" }
+
+priv fn made_records(data: str) -> Vec<MadeRecord> needs { std.sys.Fs } fails { Trouble } { (load<MadeRecords>(made_file(data))? ?? MadeRecords {}).records.clone() }
+
+priv fn save_made(data: str, records: Vec<MadeRecord>) needs { std.sys.Fs } fails { Trouble } { if records.is_empty() { forget(made_file(data))? } else { save(made_file(data), MadeRecords { records: records.clone() })? } }
+
+/// Whether this can be the id of a zone or a record. It becomes a part of an address.
+priv fn is_id(text: str) -> bool { text.len() == 32 && std.enc.is_lower_hex(text) }
+
+/// Whether this can be a key of Cloudflare. It goes into the input of `curl`.
+fn is_dns_key(text: str) -> bool { text.len() >= 20 && text.len() <= 200 && is_b64url(text) }
+
+/// Asks the API of Cloudflare.
+priv fn ask_cloudflare(c: Cloudflare, method: str, path: str, body: str) -> Reply needs { Web } fails { Trouble } {
+    let r = ask_web(Ask { url: "${c.address}$path", method: method.clone(), body: body.clone(), bearer: c.key.clone() })?
+    let state = std.json.decode<ApiState>(r.body) ?? ApiState { success: false }
+    if r.status >= 200 && r.status < 300 && state.success { return r }
+    let first: Option<ApiError> = state.errors.get_cloned(0)
+    let why: str = if first is .Some(e) { "with this reason: ${shown(e.message)}" } else { "with status ${r.status}" }
+    if r.status == 429 || r.status >= 500 || r.status < 300 { fail Trouble { code: SILENT, cause: "Cloudflare cannot help now, and answered $why", wait: r.wait } }
+    // 6003 and 6111 mean that the key has a wrong form, and 9109 and 10000 that it is not good.
+    let is_key = r.status == 401 || r.status == 403 || state.errors.any { e => e.code == 6003 || e.code == 6111 || e.code == 9109 || e.code == 10000 }
+    if is_key { fail Trouble { code: "DNS_KEY_REFUSED", cause: "Cloudflare does not accept the DNS key for this, and answered $why" } }
+    fail Trouble { code: "DNS_REFUSED", cause: "Cloudflare refused this $why" }
+}
+
+priv fn read_cloudflare<T: std.Json>(r: Reply) -> T fails { Trouble } { std.json.decode<T>(r.body) catch { std.json.Bad { .. } => fail Trouble { code: "ANSWER_DAMAGED", cause: "Cloudflare sent an answer that is not as its documents say, so it was not used" } } }
+
+/// The id of the domain at Cloudflare that `name` belongs to: the longest one that the key can see.
+priv fn find_zone(c: Cloudflare, name: str) -> str needs { Web } fails { Trouble } {
+    let rest = base_name(name)
+    while rest.contains(".") {
+        let found = read_cloudflare<ZoneList>(ask_cloudflare(c, "", "/zones?name=$rest", "")?)?
+        for z in found.result { if z.name == rest && is_id(z.id) { return z.id.clone() } }
+        rest = rest[(rest.find(".") ?? 0) + 1..].clone()
+    }
+    fail Trouble { code: "DNS_KEY_REFUSED", cause: "The DNS key gives no access to a domain at Cloudflare that $name belongs to" }
+}
+
+/// The records with exactly this name and value, as Cloudflare shows them.
+priv fn read_records(c: Cloudflare, zone: str, name: str, value: str) -> Vec<DnsRecord> needs { Web } fails { Trouble } {
+    let list = read_cloudflare<DnsRecordList>(ask_cloudflare(c, "", "/zones/$zone/dns_records?type=TXT&name=$name&per_page=100", "")?)?
+    list.result.filter { r => r.kind == "TXT" && r.name == name && without_quotes(r.content) == value }
+}
+
+/// The same, to remove them. Without its id, a record cannot be removed, so it must not count as gone.
+priv fn find_records(c: Cloudflare, zone: str, name: str, value: str) -> Vec<DnsRecord> needs { Web } fails { Trouble } {
+    let found = read_records(c, zone, name, value)?
+    if found.any({ r => !is_id(r.id) }) { fail Trouble { code: "ANSWER_DAMAGED", cause: "Cloudflare shows a record of Sigillum without a proper id, so it was not used" } }
+    found
+}
+
+/// Cloudflare shows a text with or without quotes around it.
+priv fn without_quotes(text: str) -> str { if text.len() >= 2 && text.starts_with("\"") && text.ends_with("\"") { text[1..text.len() - 1].clone() } else { text.clone() } }
+
+/// Makes the record that proves `host`, which is a name that Sigillum chose itself, never one from an
+/// answer. Returns the zone at Cloudflare.
+priv fn publish(data: str, c: Cloudflare, host: str, value: str) -> str needs { Web, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let name = "$RECORD_START$host"
+    let made = made_records(data)?
+    let before = made.find_index { m => m.name == name && m.value == value }
+    let zone = find_zone(c, host)?
+    if !find_records(c, zone, name, value)?.is_empty() { return zone }
+    // One that is made again is new: that it was gone before says nothing.
+    if before is .Some(i) { made[i].gone = 0 } else { made.push(MadeRecord { zone: zone.clone(), name: name.clone(), value: value.clone(), time: std.sys.Clock.wall().ns / 1_000_000_000 }) }
+    save_made(data, made)?
+    let _ = ask_cloudflare(c, "POST", "/zones/$zone/dns_records", "{\"type\":\"TXT\",\"name\":\"$name\",\"content\":\"\\\"$value\\\"\",\"ttl\":60,\"comment\":\"Made by Sigillum. It removes this record itself\"}")?
+    zone
+}
+
+/// Removes every record that Sigillum made and that is still there. A record counts as made by
+/// Sigillum only when its name and its value are both in the list, and nobody else can know that value
+/// before it is published.
+fn clean_dns(data: str, c: Cloudflare) needs { Web, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let first: Option<Trouble> = .None
+    for m in made_records(data)? {
+        try { clean_record(data, c, m)? } catch { Trouble { code, cause, wait } => if first.is_none() { first = .Some(Trouble { code, cause, wait }) } }
+    }
+    if first is .Some(t) { fail t }
+}
+
+/// Removes one record, and then forgets it. One empty answer is not enough to forget a record that was
+/// not removed: Cloudflare may still make it, or not show it yet.
+priv fn clean_record(data: str, c: Cloudflare, m: MadeRecord) needs { Web, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let is_removed = remove_record(c, m)?
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let left = made_records(data)?.filter { o => o != m }
+    if !is_removed && (m.gone == 0 || now < m.gone + VISIBLE_SECONDS.to_i64()) {
+        left.push(MadeRecord { zone: m.zone.clone(), name: m.name.clone(), value: m.value.clone(), time: m.time, gone: if m.gone == 0 { now } else { m.gone } })
+    }
+    save_made(data, left)?
+}
+
+/// Removes one record of the list. True means that it was there.
+priv fn remove_record(c: Cloudflare, m: MadeRecord) -> bool needs { Web } fails { Trouble } {
+    if !m.name.starts_with(RECORD_START) || !is_id(m.zone) || !is_b64url(m.value) { return true }
+    let found = find_records(c, m.zone, m.name, m.value)?
+    for r in found { let _ = ask_cloudflare(c, "DELETE", "/zones/${m.zone}/dns_records/${r.id}", "")? }
+    !found.is_empty()
+}
+
+/// Whether the public DNS shows this record.
+priv fn is_public_now(c: Cloudflare, name: str, value: str) -> bool needs { Web } fails { Trouble } {
+    let r = ask_web(Ask { url: "${c.public_dns}?name=$name&type=TXT", accept: "application/dns-json" })?
+    if r.status != 200 { return false }
+    let answer = std.json.decode<DnsReply>(r.body) ?? DnsReply {}
+    answer.Answer.any { a => a.kind == 16 && without_quotes(a.data) == value }
+}
+
+/// Waits until Cloudflare and the public DNS both show every record: its host, its value and its zone.
+priv fn wait_until_visible(c: Cloudflare, records: Vec<(str, str, str)>) needs { Web, std.sys.Clock } fails { Trouble } {
+    let end = std.sys.Clock.now() + VISIBLE_SECONDS * 1_000_000_000
+    let pause: i64 = 3
+    let left = records.clone()
+    let last: str = ""
+    while !left.is_empty() {
+        // Not at once, because a DNS server also remembers that a name does not exist.
+        wait_a_while(pause.to_u64())?
+        pause = std.num.min(pause * 2, 30)
+        let still: Vec<(str, str, str)> = []
+        for r in left {
+            let name = "$RECORD_START${r.0}"
+            let is_there = try { !read_records(c, r.2, name, r.1)?.is_empty() && is_public_now(c, name, r.1)? } catch { Trouble { cause, .. } => {
+                last = ". The last problem was: $cause"
+                false
+            } }
+            if !is_there { still.push(r.clone()) }
+        }
+        left = still
+        if !left.is_empty() && std.sys.Clock.now() >= end { fail Trouble { code: "DNS_RECORD_NOT_VISIBLE", cause: "The record $RECORD_START${left[0].0} did not appear at Cloudflare and in the public DNS within ${VISIBLE_SECONDS / 60} minutes$last" } }
+    }
+}
+
+/// Tries whether the DNS key can make and remove a record for `host`. A record of an earlier try, perhaps
+/// in a domain that this key cannot see, says nothing about this key.
+fn try_dns_key(data: str, c: Cloudflare, host: str) needs { Web, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let value = "sigillum-test-${std.enc.hex_str(std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail no_random() })}"
+    let made = try publish(data, c, host, value)
+    let cleaned: Result<(), Trouble> = try { for m in made_records(data)? { if m.value == value { clean_record(data, c, m)? } } }
+    clean_dns(data, c) ?? ()
+    if made is .Err(t) { fail t }
+    if cleaned is .Err(t) { fail t }
+}

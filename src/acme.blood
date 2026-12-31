@@ -1,0 +1,173 @@
+namespace sigillum
+
+// The conversation with Let's Encrypt, as RFC 8555 describes it.
+
+/// Where Let's Encrypt takes which request.
+@derive(std.Json)
+priv struct Places { newNonce: str, newAccount: str, newOrder: str, revokeCert: str = "", renewalInfo: str = "" }
+
+/// Why Let's Encrypt refused something.
+@derive(std.Json)
+priv struct Problem {
+    @std.Json(rename: "type")
+    kind: str = "",
+    detail: str = "",
+}
+
+@derive(std.Json)
+priv struct Order { status: str, finalize: str = "", certificate: str = "", authorizations: Vec<str> = [], error: Option<Problem> = .None }
+
+@derive(std.Json)
+priv struct Subject { value: str }
+
+@derive(std.Json)
+priv struct Challenge {
+    @std.Json(rename: "type")
+    kind: str = "",
+    url: str = "",
+    token: str = "",
+    error: Option<Problem> = .None,
+}
+
+/// What Let's Encrypt knows about the proof for one name.
+@derive(std.Json)
+priv struct Proof { status: str, identifier: Subject, wildcard: bool = false, challenges: Vec<Challenge> = [] }
+
+/// One conversation. `account` is empty until the account is known.
+pub struct Acme { key: Key, account: str, nonce: str, origin: str, places: Places }
+
+priv fn damaged(what: str) -> Trouble { Trouble { code: "ANSWER_DAMAGED", cause: "Let's Encrypt sent $what that is not as the standard says, so it was not used" } }
+
+priv fn no_key() -> Trouble { Trouble { code: "DATA_UNREADABLE", cause: "A private key cannot be made or used" } }
+
+priv fn read_answer<T: std.Json>(body: str, what: str) -> T fails { Trouble } { std.json.decode<T>(body) catch { std.json.Bad { .. } => fail damaged(what) } }
+
+/// Starts a conversation. Every address that Let's Encrypt names must be on the same server as `directory`.
+fn open_acme(directory: str, key: Key, account: str) -> Acme needs { Web } fails { Trouble } {
+    let .Some(origin) = origin_of(directory) else { fail damaged("a list of addresses") }
+    let r = ask_web(Ask { url: directory.clone() })?
+    if r.status != 200 { fail refusal(r) }
+    let places = read_answer<Places>(r.body, "a list of addresses")?
+    let a = Acme { key: key.clone(), account: account.clone(), nonce: "", origin, places }
+    for url in [a.places.newNonce.clone(), a.places.newAccount.clone(), a.places.newOrder.clone()] { check_place(a, url)? }
+    a
+}
+
+priv fn check_place(a: Acme, url: str) fails { Trouble } { if origin_of(url) != .Some(a.origin.clone()) || !is_safe(url) { fail damaged("an address of another server") } }
+
+/// Sends a signed message. An empty `payload` only reads. Let's Encrypt may refuse a good message
+/// because its number was used up, and then it is sent again with a new one.
+priv fn say(mut a: Acme, url: str, payload: str) -> Reply needs { Web, std.sys.Random } fails { Trouble } {
+    check_place(a, url)?
+    let r = Reply { status: 0 }
+    for _ in 0..20 {
+        if a.nonce == "" {
+            let n = ask_web(Ask { url: a.places.newNonce.clone() })?
+            if n.status >= 500 || n.status == 429 { fail refusal(n) }
+            a.nonce = n.nonce.clone()
+            if !is_b64url(a.nonce) { fail damaged("a number for messages") }
+        }
+        let who: str = if a.account == "" { "\"jwk\":${public_jwk(a.key)}" } else { "\"kid\":${std.json.encode(a.account)}" }
+        let head = b64url(std.bytes.of_str("{\"alg\":\"ES256\",$who,\"nonce\":\"${a.nonce}\",\"url\":${std.json.encode(url)}}"))
+        let body = b64url(std.bytes.of_str(payload))
+        let signature = sign(a.key, std.bytes.of_str("$head.$body")) catch { KeyFault { .. } => fail no_key() }
+        let raw = raw_signature(signature) catch { tls.BadDer { .. } => fail no_key() }
+        a.nonce = ""
+        r = ask_web(Ask { url: url.clone(), body: "{\"protected\":\"$head\",\"payload\":\"$body\",\"signature\":\"${b64url(raw)}\"}", kind: "application/jose+json" })?
+        if is_b64url(r.nonce) { a.nonce = r.nonce.clone() }
+        if r.status >= 200 && r.status < 300 { return r }
+        if !problem_of(r).kind.ends_with(":badNonce") { fail refusal(r) }
+    }
+    fail refusal(r)
+}
+
+priv fn problem_of(r: Reply) -> Problem { std.json.decode<Problem>(r.body) ?? Problem {} }
+
+/// This account does not exist at Let's Encrypt any more. It is made again.
+const ACCOUNT_GONE: str = "ACCOUNT_GONE"
+/// This certificate was declared invalid before.
+const REVOKED_BEFORE: str = "REVOKED_BEFORE"
+
+priv fn refusal(r: Reply) -> Trouble {
+    let p = problem_of(r)
+    let why: str = if p.detail == "" { "with status ${r.status}" } else { "with this reason: ${shown(p.detail)}" }
+    // With 503, the server is busy, and this account has not reached a limit.
+    if p.kind.ends_with(":rateLimited") && r.status != 503 { return Trouble { code: "CERTIFICATE_LIMIT_REACHED", cause: "Let's Encrypt has had too many requests, and answered $why", wait: std.num.max(r.wait, 3600) } }
+    if p.kind.ends_with(":alreadyRevoked") { return Trouble { code: REVOKED_BEFORE, cause: "This certificate is invalid already" } }
+    if p.kind.ends_with(":accountDoesNotExist") { return Trouble { code: ACCOUNT_GONE, cause: "Let's Encrypt does not know this account" } }
+    if r.status >= 500 || r.status == 429 || r.status == 0 { return Trouble { code: SILENT, cause: "Let's Encrypt cannot help now, and answered $why", wait: r.wait } }
+    Trouble { code: "REQUEST_REFUSED", cause: "Let's Encrypt refused this $why", wait: r.wait }
+}
+
+/// Makes the account, or finds it when this key already has one.
+fn find_account(mut a: Acme) needs { Web, std.sys.Random } fails { Trouble } {
+    a.account = ""
+    let r = say(mut a, a.places.newAccount.clone(), "{\"termsOfServiceAgreed\":true}")?
+    check_place(a, r.location)?
+    a.account = r.location.clone()
+}
+
+/// Asks for a certificate and returns the address of the order. `replaces` names the certificate that
+/// it renews. Let's Encrypt may refuse that name, and then the order is made without it.
+priv fn new_order(mut a: Acme, names: Vec<str>, replaces: str) -> str needs { Web, std.sys.Random } fails { Trouble } {
+    let list: Vec<str> = names.map { n => "{\"type\":\"dns\",\"value\":${std.json.encode(n)}}" }
+    let names_part = "\"identifiers\":[${std.text.join(list, ",")}]"
+    let place = a.places.newOrder.clone()
+    let r = try { say(mut a, place, if replaces == "" { "{$names_part}" } else { "{$names_part,\"replaces\":\"$replaces\"}" })? } catch {
+        Trouble { code: "REQUEST_REFUSED", .. } if replaces != "" => say(mut a, place, "{$names_part}")?,
+        _ => ?,
+    }
+    check_place(a, r.location)?
+    r.location.clone()
+}
+
+priv fn read_order(mut a: Acme, url: str) -> (Order, u64) needs { Web, std.sys.Random } fails { Trouble } {
+    let r = say(mut a, url, "")?
+    (read_answer<Order>(r.body, "an order")?, r.wait)
+}
+
+priv fn read_proof(mut a: Acme, url: str) -> (Proof, u64) needs { Web, std.sys.Random } fails { Trouble } {
+    let r = say(mut a, url, "")?
+    (read_answer<Proof>(r.body, "a question for a proof")?, r.wait)
+}
+
+/// The text that proves a name in DNS, for one question of Let's Encrypt.
+priv fn dns_proof(k: Key, token: str) -> str { b64url(std.crypto.sha256(std.bytes.of_str("$token.${fingerprint(k)}"))) }
+
+/// Declares a certificate invalid.
+fn revoke_certificate(mut a: Acme, cert: [u8]) needs { Web, std.sys.Random } fails { Trouble } {
+    let place = a.places.revokeCert.clone()
+    let _ = say(mut a, place, "{\"certificate\":\"${b64url(cert)}\"}")?
+}
+
+/// When Let's Encrypt wants a certificate to be renewed, in seconds, and after how many seconds to
+/// ask again.
+@derive(std.Eq, std.Json, Copy)
+pub struct Advice { start: i64, end: i64, again: u64 }
+
+@derive(std.Json)
+priv struct AdviceWindow { start: str, end: str }
+
+@derive(std.Json)
+priv struct AdviceAnswer { suggestedWindow: AdviceWindow }
+
+/// Asks when to renew this certificate, or `.None` when Let's Encrypt gives no advice.
+fn ask_advice(directory: str, cert: [u8]) -> Option<Advice> needs { Web } fails { Trouble } {
+    let .Some(origin) = origin_of(directory) else { fail damaged("a list of addresses") }
+    let list = ask_web(Ask { url: directory.clone() })?
+    if list.status != 200 { fail refusal(list) }
+    let place = read_answer<Places>(list.body, "a list of addresses")?.renewalInfo.clone()
+    if place == "" { return .None }
+    if origin_of(place) != .Some(origin) { fail damaged("an address of another server") }
+    let name = advice_name(cert) catch { tls.BadDer { .. } => return .None }
+    let r = ask_web(Ask { url: "$place/$name" })?
+    if r.status == 404 { return .None }
+    if r.status != 200 { fail refusal(r) }
+    let w = read_answer<AdviceAnswer>(r.body, "renewal advice")?.suggestedWindow
+    let start = std.time.parse_rfc3339(w.start) catch { std.Malformed { .. } => fail damaged("renewal advice") }
+    let end = std.time.parse_rfc3339(w.end) catch { std.Malformed { .. } => fail damaged("renewal advice") }
+    if end.ns <= start.ns { fail damaged("renewal advice") }
+    let from = start.ns / 1_000_000_000
+    // Both can be in the same second.
+    .Some(Advice { start: from, end: std.num.max(end.ns / 1_000_000_000, from + 1), again: std.num.clamp(r.wait, 3600, 86400) })
+}

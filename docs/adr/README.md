@@ -9,3 +9,4 @@ The important choices in this project, and why they were made. How and when to w
 | [0003](0003-make-private-keys-in-blood.md) | Make private keys with Blood's own code | Accepted |
 | [0004](0004-start-with-test-certificates.md) | Real certificates only after the owner turns them on | Accepted |
 | [0005](0005-renew-during-the-emergency-stop.md) | Keep renewing during the emergency stop | Accepted |
+| [0006](0006-repair-damaged-files-during-the-emergency-stop.md) | Repair damaged files during the emergency stop | Proposed |
